@@ -37,19 +37,21 @@
   wtype,
   # The release archive is the only source: it carries the native shell, the
   # node server with its prebuilt native modules, and the renderer bundle, none
-  # of which is built here. Version and hash are the two literals `nix-update`
-  # moves to the latest release together.
+  # of which is built here. Flake builds pass version, url and sha256 parsed
+  # from the locked alma-release input; defaults keep standalone callPackage working.
   version ? "0.4.1806",
+  url ? "https://github.com/yetone/alma-releases/releases/download/v${version}/alma-${version}-linux-x64.zip",
+  sha256 ? null,
   hash ? "sha256-pB4BY3nPnzEjN4Ds62CWGNHBrj1aZ7giU9q1g/1tey0=",
 }:
 
 let
-  archive = "alma-${version}-linux-x64.zip";
-
-  src = fetchurl {
-    url = "https://github.com/yetone/alma-releases/releases/download/v${version}/${archive}";
-    inherit hash;
-  };
+  src = fetchurl (
+    {
+      inherit url;
+    }
+    // (if sha256 != null then { inherit sha256; } else { inherit hash; })
+  );
 
   readabilitySrc = fetchurl {
     url = "https://registry.npmjs.org/@mozilla/readability/-/readability-0.6.0.tgz";

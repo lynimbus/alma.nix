@@ -1,26 +1,54 @@
 {
   description = "Standalone Nix flake for Alma packaging, backup, and incremental memory distillation";
 
-  inputs.nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
+
+    alma-release = {
+      url = "file+https://api.github.com/repos/yetone/alma-releases/releases/latest";
+      flake = false;
+    };
+  };
 
   outputs =
     {
       self,
       nixpkgs,
+      alma-release,
     }:
     let
+      lib = nixpkgs.lib;
+      release = builtins.fromJSON (builtins.readFile alma-release);
+      almaVersion = lib.removePrefix "v" release.tag_name;
+      almaAssetName = "alma-${almaVersion}-linux-x64.zip";
+      almaAssets = builtins.filter (a: (a.name or "") == almaAssetName) (release.assets or [ ]);
+      almaAsset =
+        if almaAssets != [ ] then
+          builtins.head almaAssets
+        else
+          throw "alma-release (${release.tag_name}) is missing asset ${almaAssetName}";
+      almaSha256 =
+        if lib.hasPrefix "sha256:" (almaAsset.digest or "") then
+          lib.removePrefix "sha256:" almaAsset.digest
+        else
+          throw "alma-release asset ${almaAssetName} is missing sha256 digest";
+
       systems = [
         "x86_64-linux"
         "aarch64-linux"
         "x86_64-darwin"
         "aarch64-darwin"
       ];
-      forAllSystems = nixpkgs.lib.genAttrs systems;
+      forAllSystems = lib.genAttrs systems;
 
       mkPkgsForOverlay =
         final: prev:
         let
-          alma = final.callPackage ./pkgs/alma.nix { };
+          alma = final.callPackage ./pkgs/alma.nix {
+            version = almaVersion;
+            url = almaAsset.browser_download_url;
+            sha256 = almaSha256;
+          };
           alma-desktop = final.callPackage ./pkgs/alma-desktop.nix { inherit alma; };
           alma-backup = final.callPackage ./pkgs/alma-backup { };
           alma-memory-distill = final.callPackage ./pkgs/alma-memory-distill { };
@@ -28,7 +56,7 @@
         {
           inherit alma-backup alma-memory-distill;
         }
-        // nixpkgs.lib.optionalAttrs (prev.stdenv.hostPlatform.system == "x86_64-linux") {
+        // lib.optionalAttrs (prev.stdenv.hostPlatform.system == "x86_64-linux") {
           inherit alma alma-desktop;
         };
 

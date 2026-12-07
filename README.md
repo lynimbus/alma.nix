@@ -16,11 +16,14 @@ Standalone Nix flake for packaging **Alma**, daily backups (`alma-backup`), and 
 
 ```nix
 {
-  inputs.alma.url = "github:lynimbus/alma.nix";
+  inputs.alma-nix = {
+    url = "github:lynimbus/alma.nix";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
 
-  outputs = { nixpkgs, home-manager, alma, ... }: {
+  outputs = { nixpkgs, home-manager, alma-nix, ... }: {
     # Inside your Home Manager configuration:
-    imports = [ alma.homeManagerModules.default ];
+    imports = [ alma-nix.homeManagerModules.default ];
 
     programs.alma = {
       enable = true;
@@ -40,6 +43,19 @@ Standalone Nix flake for packaging **Alma**, daily backups (`alma-backup`), and 
 ```
 
 `overlays.default` is also provided if you want `pkgs.alma`, `pkgs.alma-desktop`, `pkgs.alma-backup`, and `pkgs.alma-memory-distill` directly in `pkgs`.
+
+## Tracking Upstream Releases
+
+`alma.nix` tracks `yetone/alma-releases` via its non-flake `alma-release` input (`file+https://api.github.com/repos/yetone/alma-releases/releases/latest`), parsing `tag_name`, `browser_download_url`, and `digest` in pure Nix eval.
+
+This repository intentionally does **not** commit `flake.lock` (it is listed in `.gitignore`). Downstream flakes only need to declare the single `alma-nix` input above; running `nix flake update alma-nix` or `nix flake update` in your downstream flake automatically resolves and locks the latest upstream `alma-release` into the downstream `flake.lock`.
+
+When running checks or builds directly inside this repository without writing a lock file:
+
+```bash
+nix flake check --no-write-lock-file
+nix build .#alma --no-write-lock-file
+```
 
 ## Standalone Usage (`alma-memory-distill`, No NixOS Required)
 

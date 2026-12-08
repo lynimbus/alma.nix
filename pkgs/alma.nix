@@ -39,10 +39,10 @@
   # node server with its prebuilt native modules, and the renderer bundle, none
   # of which is built here. Flake builds pass version, url and sha256 parsed
   # from the locked alma-release input; defaults keep standalone callPackage working.
-  version ? "0.4.1806",
+  version ? "0.4.1906",
   url ? "https://github.com/yetone/alma-releases/releases/download/v${version}/alma-${version}-linux-x64.zip",
   sha256 ? null,
-  hash ? "sha256-pB4BY3nPnzEjN4Ds62CWGNHBrj1aZ7giU9q1g/1tey0=",
+  hash ? "sha256-EECmw5yj4yM9qkHCGbOPw+pQ7SXqr2kd56cclQZu7II=",
 }:
 
 let
@@ -52,11 +52,6 @@ let
     }
     // (if sha256 != null then { inherit sha256; } else { inherit hash; })
   );
-
-  readabilitySrc = fetchurl {
-    url = "https://registry.npmjs.org/@mozilla/readability/-/readability-0.6.0.tgz";
-    hash = "sha256-bTw8xQ2tUbVDkl3q3GbVtYzSJi0dWF8q4KRJdWJ62Rk=";
-  };
 
   # The release's two big binaries need different patchelf: 0.15.2 writes a
   # --set-rpath into the ~77MB Go shell that leaves it dying with SIGSEGV,
@@ -138,8 +133,8 @@ stdenvNoCC.mkDerivation {
   # find them; autoPatchelfHook writes that rpath from this list.
   runtimeDependencies = runtimeLibs;
 
-  # Two of the ws addons ship a musl build beside the glibc one; the loader
-  # never picks the musl file here, and its interpreter is not in the closure.
+  # The utf-8-validate ws addon ships a musl build beside the glibc one; the
+  # loader never picks the musl file here, and its interpreter is not in the closure.
   autoPatchelfIgnoreMissingDeps = [ "libc.musl-x86_64.so.1" ];
 
   # The release ships no source and nothing is compiled, so there is nothing to
@@ -158,16 +153,6 @@ stdenvNoCC.mkDerivation {
     mkdir -p $out/lib/alma
     install -Dm755 alma $out/lib/alma/alma
     cp -r alma-server $out/lib/alma/
-
-    # Upstream omits @mozilla/readability from alma-server's bundled node_modules,
-    # causing `alma browser read` (readability-source) to fail with HTTP 500.
-    # Install it declaratively only when absent so upstream inclusion won't collide.
-    if [ ! -e "$out/lib/alma/alma-server/lib/node_modules/@mozilla/readability/Readability.js" ] &&
-       [ ! -e "$out/lib/alma/alma-server/node_modules/@mozilla/readability/Readability.js" ]; then
-      mkdir -p "$out/lib/alma/alma-server/node_modules/@mozilla/readability"
-      tar -xzf ${readabilitySrc} --strip-components=1 --no-same-owner \
-        -C "$out/lib/alma/alma-server/node_modules/@mozilla/readability"
-    fi
 
     # The app's own updater would download a release and rewrite the files
     # under $out, which the store does not allow and which a rebuild has to do
@@ -195,9 +180,12 @@ stdenvNoCC.mkDerivation {
   # in $out/bin (alma-desktop for the GUI and alma for the CLI), tell the
   # shell not to write ~/.local/bin/alma, and append the bundled bun/uv dirs
   # plus grim/wtype (for Wayland mobile remote desktop via wlroots protocols)
-  # to PATH.
+  # to PATH. Place the GUI wrapper beside $out/lib/alma/alma with
+  # --argv0 alma-desktop and symlink it into $out/bin so upstream's Linux
+  # autostart launcher() resolves the PATH wrapper instead of /nix/store/.../lib/alma/alma.
   preFixup = ''
-    makeWrapper $out/lib/alma/alma $out/bin/alma-desktop \
+    makeWrapper $out/lib/alma/alma $out/lib/alma/alma-desktop \
+      --argv0 alma-desktop \
       "''${gappsWrapperArgs[@]}" \
       --set ALMA_FA6_NO_CLI 1 \
       --suffix PATH : "$out/lib/alma/alma-server/resources/bun:$out/lib/alma/alma-server/resources/uv:${
@@ -206,6 +194,8 @@ stdenvNoCC.mkDerivation {
           wtype
         ]
       }"
+    mkdir -p $out/bin
+    ln -s ../lib/alma/alma-desktop $out/bin/alma-desktop
 
     makeWrapper $out/lib/alma/alma-server/runtime/node $out/bin/alma \
       --add-flags "$out/lib/alma/alma-server/resources/cli/alma" \
@@ -244,7 +234,9 @@ stdenvNoCC.mkDerivation {
     grep -q 'cannot open display' <<<"$gui_out"
 
     $out/bin/alma --help | grep -q '^Alma CLI'
+    $out/bin/alma --help | grep -q -- '--version'
 
+    # Regression check: upstream >= 0.4.1898 bundles @mozilla/readability in alma-server.
     $out/lib/alma/alma-server/runtime/node --input-type=module -e \
       "import { createRequire } from 'node:module'; createRequire('$out/lib/alma/alma-server/lib/server.mjs').resolve('@mozilla/readability/Readability.js');"
 

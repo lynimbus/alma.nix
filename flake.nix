@@ -156,6 +156,11 @@
             assert
               hmEval.config.systemd.user.timers.alma-backup.Timer.Persistent
                 or (!pkgs.stdenv.hostPlatform.isLinux);
+            assert
+              (system != "x86_64-linux")
+              || (lib.hasInfix "Exec=alma-desktop --mygo-opened-at-login"
+                hmEval.config.xdg.configFile."autostart/com.yetone.alma.desktop".text
+              );
             pkgs.runCommandLocal "check-home-manager-eval" { } ''
               touch $out
             '';

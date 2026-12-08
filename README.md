@@ -4,7 +4,7 @@ Standalone Nix flake for packaging **Alma**, daily backups (`alma-backup`), and 
 
 ## Packages
 
-- `alma` (`x86_64-linux`): Alma CLI (`alma`) and GUI (`alma-desktop`) with `@mozilla/readability`, `grim`/`wtype` runtime dependencies, and `passthru.bump`.
+- `alma` (`x86_64-linux`): Alma CLI (`alma`) and GUI (`alma-desktop`) with `grim`/`wtype` runtime dependencies and `passthru.bump`.
 - `alma-desktop` (`x86_64-linux`): Desktop GUI entry point (`meta.mainProgram = "alma-desktop"`).
 - `alma-backup`: Incremental whitelist sync + `sqlite3 .backup` snapshot to Git (`ALMA_BACKUP_REPO`, `ALMA_BACKUP_BRANCH`).
 - `alma-memory-distill`: Pure Node 24 ESM distiller (`node:sqlite`, `fetch`, `node:fs`) that reads `~/.config/alma/chat_threads.db` read-only and updates `~/.config/alma/MEMORY.md` with a 7-day rolling summary window.

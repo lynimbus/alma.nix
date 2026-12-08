@@ -208,7 +208,7 @@ in
               [Desktop Entry]
               Type=Application
               Name=Alma
-              Exec="${cfg.package}/bin/alma-desktop" --mygo-opened-at-login
+              Exec=alma-desktop --mygo-opened-at-login
               Terminal=false
               X-GNOME-Autostart-enabled=true
             '';

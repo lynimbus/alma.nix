@@ -74,7 +74,8 @@ done
 for d in "${CORE_DIRS[@]}"; do
   if [[ -d "$ALMA_DIR/$d" ]]; then
     mkdir -p "$DEST/$d"
-    rsync -a --delete "$ALMA_DIR/$d/" "$DEST/$d/"
+    # Exclude nested .git metadata (e.g. Git-tracked MemFS under memory/) so backup git add never creates broken gitlinks.
+    rsync -a --delete --exclude='.git' "$ALMA_DIR/$d/" "$DEST/$d/"
   else
     rm -rf "${DEST:?}/${d:?}"
   fi

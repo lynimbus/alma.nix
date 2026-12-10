@@ -1,0 +1,264 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import test from "node:test";
+
+import { main } from "../src/cli.mjs";
+import { ingestIntoColdArchive, withColdDb } from "../src/cold-store.mjs";
+import { resolveConfig } from "../src/config.mjs";
+import { startMcpServer } from "../src/mcp.mjs";
+
+async function withTempEnv(fn) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "alma-mem-mcp-test-"));
+  try {
+    const almaDir = path.join(root, "alma");
+    const stateDir = path.join(root, "state");
+    fs.mkdirSync(almaDir, { recursive: true });
+    const cfg = resolveConfig({ ignoreConfigFile: true, almaDir, stateDir });
+
+    withColdDb(cfg.archiveDbPath, (db) => {
+      ingestIntoColdArchive(db, {
+        sessions: [
+          {
+            id: "s-mcp",
+            source: "alma",
+            title: "MCP 测试会话",
+            created_at: "2026-12-10T01:00:00Z",
+            updated_at: "2026-12-10T01:03:00Z",
+          },
+        ],
+        messages: [
+          {
+            id: "mm0",
+            session_id: "s-mcp",
+            role: "user",
+            content: "前导轮次：准备验证 MCP 接口。",
+            created_at: "2026-12-10T01:00:00Z",
+          },
+          {
+            id: "mm1",
+            session_id: "s-mcp",
+            role: "assistant",
+            content: "命中轮次：使用零依赖 JSON-RPC 2.0 暴露冷热记忆检索。",
+            created_at: "2026-12-10T01:01:00Z",
+          },
+          {
+            id: "mm2",
+            session_id: "s-mcp",
+            role: "user",
+            content: "后续轮次：确认返回完整原话且不截断。",
+            created_at: "2026-12-10T01:02:00Z",
+          },
+        ],
+      });
+    });
+
+    return await fn({ root, cfg, almaDir, stateDir });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("MCP stdio server handles initialize, tools/list, tools/call (hot+git+cold+obelisk), and resources/read", async () => {
+  await withTempEnv(async ({ cfg }) => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const responses = [];
+    let buf = "";
+    output.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.trim()) {
+          responses.push(JSON.parse(line));
+        }
+      }
+    });
+
+    const serverDone = startMcpServer({
+      cfg,
+      input,
+      output,
+      now: () => new Date("2026-12-10T09:00:00Z"),
+    });
+
+    const send = (obj) => input.write(`${JSON.stringify(obj)}\n`);
+
+    send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } });
+    send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+    send({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "memory_upsert",
+        arguments: {
+          block: "decisions",
+          key: "mcp-transport",
+          content: "MCP 服务端采用零依赖 stdio JSON-RPC 2.0。",
+          timestamp: "2026-12-10T08:00:00Z",
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "memory_search",
+        arguments: {
+          query: "冷热记忆",
+          since: "2026-12-10",
+          until: "2026-12-10",
+          before: 1,
+          after: 1,
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: {
+        name: "obelisk_query",
+        arguments: {
+          action: "sql",
+          sql: "SELECT COUNT(*) AS cnt FROM messages",
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: {
+        name: "obelisk_query",
+        arguments: {
+          action: "sql",
+          sql: "DELETE FROM messages",
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "resources/read",
+      params: { uri: "memory://compiled/MEMORY.md" },
+    });
+    send({
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: { name: "memory_history", arguments: { limit: 5 } },
+    });
+
+    input.end();
+    const exitCode = await serverDone;
+    assert.equal(exitCode, 0);
+
+    const byId = new Map(responses.map((r) => [r.id, r]));
+    assert.equal(byId.get(1).result.serverInfo.name, "alma-memory");
+    assert.ok(byId.get(2).result.tools.some((t) => t.name === "memory_search"));
+    assert.ok(byId.get(2).result.tools.some((t) => t.name === "obelisk_query"));
+    assert.equal(byId.get(3).result.structuredContent.git.committed, true);
+
+    const searchData = byId.get(4).result.structuredContent;
+    assert.equal(searchData.count, 1);
+    assert.equal(searchData.hits[0].match.message_id, "mm1");
+    assert.equal(searchData.hits[0].context.length, 3);
+    assert.match(searchData.hits[0].context[0].content, /前导轮次/);
+    assert.match(searchData.hits[0].context[2].content, /后续轮次/);
+
+    assert.equal(byId.get(5).result.structuredContent.rows[0].cnt, 3);
+    assert.equal(byId.get(6).result.isError, true);
+
+    const compiledResource = byId.get(7).result.contents[0].text;
+    assert.match(compiledResource, /仅在与当前对话主题直接相关时自然使用/);
+    assert.match(compiledResource, /mcp-transport/);
+
+    assert.equal(byId.get(8).result.structuredContent.count, 1);
+  });
+});
+
+test("CLI supports config.json, set/blocks/retire/search/context/obelisk/history/rollback/status", async () => {
+  await withTempEnv(async ({ root, almaDir, stateDir }) => {
+    const configPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ almaDir, stateDir, cold: { contextBefore: 1, contextAfter: 1 } }),
+      "utf8",
+    );
+
+    const run = async (args) => {
+      const out = [];
+      const err = [];
+      const code = await main(["--config", configPath, ...args], {
+        log: (line) => out.push(line),
+        errorLog: (line) => err.push(line),
+        now: () => new Date("2026-12-10T09:00:00Z"),
+      });
+      return { code, stdout: out.join("\n"), stderr: err.join("\n") };
+    };
+
+    const set1 = await run([
+      "set",
+      "--block",
+      "preferences",
+      "--key",
+      "shell",
+      "--content",
+      "主力 Shell 为 Fish。",
+      "--timestamp",
+      "2026-12-09T09:00:00Z",
+      "--json",
+    ]);
+    assert.equal(set1.code, 0, set1.stderr);
+    const set1Data = JSON.parse(set1.stdout);
+    assert.equal(set1Data.git.committed, true);
+
+    const set2 = await run([
+      "set",
+      "--block",
+      "preferences",
+      "--key",
+      "shell",
+      "--content",
+      "主力 Shell 为 Fish + Starship。",
+      "--timestamp",
+      "2026-12-10T09:00:00Z",
+      "--json",
+    ]);
+    assert.equal(set2.code, 0, set2.stderr);
+
+    const blocks = await run(["blocks", "preferences", "--archived", "--json"]);
+    assert.equal(blocks.code, 0);
+    const blocksData = JSON.parse(blocks.stdout);
+    assert.equal(blocksData.preferences.entries.length, 1);
+    assert.match(blocksData.preferences.entries[0].content, /Starship/);
+    assert.equal(blocksData.preferences.archived.length, 1);
+
+    const search = await run(["search", "JSON-RPC", "--json"]);
+    assert.equal(search.code, 0, search.stderr);
+    const hits = JSON.parse(search.stdout);
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].context.length, 3);
+
+    const obOverview = await run(["obelisk", "overview"]);
+    assert.equal(obOverview.code, 0, obOverview.stderr);
+    assert.equal(JSON.parse(obOverview.stdout).messageCount, 3);
+
+    const rb = await run(["rollback", set1Data.git.commit, "--json"]);
+    assert.equal(rb.code, 0, rb.stderr);
+    assert.equal(JSON.parse(rb.stdout).committed, true);
+
+    const status = await run(["status"]);
+    assert.equal(status.code, 0, status.stderr);
+    const statusData = JSON.parse(status.stdout);
+    assert.equal(statusData.hot.blocks.preferences.entries, 1);
+    assert.equal(statusData.cold.messageCount, 3);
+  });
+});

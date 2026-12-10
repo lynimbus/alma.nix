@@ -1,0 +1,226 @@
+/**
+ * Configuration resolution for alma-memory.
+ * Precedence: explicit CLI/programmatic overrides > env vars > config.json > defaults.
+ */
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { MemoryError } from "./errors.mjs";
+import { expandUserPath } from "./utils.mjs";
+
+export const DEFAULT_API_URL = "http://127.0.0.1:3425/v1/chat/completions";
+export const DEFAULT_MODEL = "group/all-fast-pool";
+
+export const DEFAULT_HOT_CONFIG = {
+  maxHotChars: 4800,
+  profileLimitChars: 1600,
+  preferencesLimitChars: 1400,
+  decisionsLimitChars: 1800,
+  maxEntriesPerBlock: 20,
+  profileTtlDays: 365,
+  preferencesTtlDays: 180,
+  decisionsTtlDays: 30,
+  gitAuthorName: "alma-memory",
+  gitAuthorEmail: "alma-memory@local",
+};
+
+export const DEFAULT_COLD_CONFIG = {
+  contextBefore: 2,
+  contextAfter: 2,
+  obeliskDbPath: null,
+};
+
+export const DEFAULT_DISTILL_CONFIG = {
+  apiUrl: DEFAULT_API_URL,
+  model: DEFAULT_MODEL,
+  apiKey: null,
+  timeout: 120,
+  retries: 1,
+  initialLookbackDays: 7,
+  maxMsgChars: 1600,
+  maxInputChars: 24000,
+};
+
+export function resolveXdgConfigHome() {
+  return process.env.XDG_CONFIG_HOME
+    ? path.resolve(expandUserPath(process.env.XDG_CONFIG_HOME))
+    : path.join(os.homedir(), ".config");
+}
+
+export function resolveXdgStateHome() {
+  return process.env.XDG_STATE_HOME
+    ? path.resolve(expandUserPath(process.env.XDG_STATE_HOME))
+    : path.join(os.homedir(), ".local", "state");
+}
+
+export function resolveAlmaDir(override = null) {
+  if (override) {
+    return path.resolve(expandUserPath(override));
+  }
+  if (process.env.ALMA_DIR) {
+    return path.resolve(expandUserPath(process.env.ALMA_DIR));
+  }
+  const candidate = path.join(resolveXdgConfigHome(), "alma");
+  if (fs.existsSync(candidate)) {
+    return candidate;
+  }
+  if (process.platform === "darwin") {
+    const macCandidate = path.join(os.homedir(), "Library", "Application Support", "alma");
+    if (fs.existsSync(macCandidate)) {
+      return macCandidate;
+    }
+  }
+  return candidate;
+}
+
+export function resolveStateDir(override = null) {
+  if (override) {
+    return path.resolve(expandUserPath(override));
+  }
+  if (process.env.ALMA_MEMORY_STATE_DIR) {
+    return path.resolve(expandUserPath(process.env.ALMA_MEMORY_STATE_DIR));
+  }
+  return path.join(resolveXdgStateHome(), "alma-memory");
+}
+
+export function resolveDefaultConfigPath(override = null) {
+  if (override) {
+    return path.resolve(expandUserPath(override));
+  }
+  if (process.env.ALMA_MEMORY_CONFIG) {
+    return path.resolve(expandUserPath(process.env.ALMA_MEMORY_CONFIG));
+  }
+  return path.join(resolveXdgConfigHome(), "alma-memory", "config.json");
+}
+
+export function loadConfigFile(configPath) {
+  if (!configPath || !fs.existsSync(configPath)) {
+    return {};
+  }
+  try {
+    const raw = fs.readFileSync(configPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new MemoryError(`config file must contain a JSON object: ${configPath}`);
+    }
+    return parsed;
+  } catch (err) {
+    if (err instanceof MemoryError) {
+      throw err;
+    }
+    throw new MemoryError(`failed to read config file ${configPath}: ${err.message}`, {
+      cause: err,
+    });
+  }
+}
+
+/**
+ * Build a complete resolved runtime config object from config file, env vars, and overrides.
+ */
+export function resolveConfig(overrides = {}) {
+  const configPath = resolveDefaultConfigPath(overrides.configPath ?? null);
+  const fileCfg = overrides.ignoreConfigFile ? {} : loadConfigFile(configPath);
+
+  const almaDir = resolveAlmaDir(overrides.almaDir ?? fileCfg.almaDir ?? null);
+  const stateDir = resolveStateDir(overrides.stateDir ?? fileCfg.stateDir ?? null);
+  const memoryDir = overrides.memoryDir
+    ? path.resolve(expandUserPath(overrides.memoryDir))
+    : process.env.ALMA_MEMORY_DIR
+      ? path.resolve(expandUserPath(process.env.ALMA_MEMORY_DIR))
+      : fileCfg.memoryDir
+        ? path.resolve(expandUserPath(fileCfg.memoryDir))
+        : path.join(almaDir, "memory");
+
+  const dbPath = overrides.dbPath
+    ? path.resolve(expandUserPath(overrides.dbPath))
+    : fileCfg.dbPath
+      ? path.resolve(expandUserPath(fileCfg.dbPath))
+      : path.join(almaDir, "chat_threads.db");
+
+  const compiledMemoryPath = overrides.compiledMemoryPath
+    ? path.resolve(expandUserPath(overrides.compiledMemoryPath))
+    : fileCfg.compiledMemoryPath
+      ? path.resolve(expandUserPath(fileCfg.compiledMemoryPath))
+      : path.join(almaDir, "MEMORY.md");
+
+  const archiveDbPath = overrides.archiveDbPath
+    ? path.resolve(expandUserPath(overrides.archiveDbPath))
+    : fileCfg.archiveDbPath
+      ? path.resolve(expandUserPath(fileCfg.archiveDbPath))
+      : path.join(stateDir, "archive.sqlite");
+
+  const statePath = path.join(stateDir, "state.json");
+  const lockPath = path.join(stateDir, "lock");
+
+  const hot = {
+    ...DEFAULT_HOT_CONFIG,
+    ...(fileCfg.hot ?? {}),
+    ...(overrides.hot ?? {}),
+  };
+
+  const coldRawObelisk =
+    overrides.cold?.obeliskDbPath ??
+    process.env.ALMA_MEMORY_OBELISK_DB ??
+    fileCfg.cold?.obeliskDbPath ??
+    null;
+
+  const cold = {
+    ...DEFAULT_COLD_CONFIG,
+    ...(fileCfg.cold ?? {}),
+    ...(overrides.cold ?? {}),
+    obeliskDbPath: coldRawObelisk ? path.resolve(expandUserPath(coldRawObelisk)) : null,
+  };
+
+  const distill = {
+    ...DEFAULT_DISTILL_CONFIG,
+    ...(fileCfg.distill ?? {}),
+    apiUrl:
+      overrides.distill?.apiUrl ??
+      process.env.ALMA_MEMORY_API_URL ??
+      process.env.ALMA_DISTILL_API_URL ??
+      process.env.MAGPIE_API_URL ??
+      fileCfg.distill?.apiUrl ??
+      DEFAULT_API_URL,
+    model:
+      overrides.distill?.model ??
+      process.env.ALMA_MEMORY_MODEL ??
+      process.env.ALMA_DISTILL_MODEL ??
+      fileCfg.distill?.model ??
+      DEFAULT_MODEL,
+    apiKey:
+      overrides.distill?.apiKey ??
+      process.env.ALMA_MEMORY_API_KEY ??
+      process.env.ALMA_DISTILL_API_KEY ??
+      process.env.OPENAI_API_KEY ??
+      fileCfg.distill?.apiKey ??
+      null,
+    ...(overrides.distill?.timeout !== undefined ? { timeout: overrides.distill.timeout } : {}),
+    ...(overrides.distill?.retries !== undefined ? { retries: overrides.distill.retries } : {}),
+    ...(overrides.distill?.initialLookbackDays !== undefined
+      ? { initialLookbackDays: overrides.distill.initialLookbackDays }
+      : {}),
+    ...(overrides.distill?.maxMsgChars !== undefined
+      ? { maxMsgChars: overrides.distill.maxMsgChars }
+      : {}),
+    ...(overrides.distill?.maxInputChars !== undefined
+      ? { maxInputChars: overrides.distill.maxInputChars }
+      : {}),
+  };
+
+  return {
+    configPath,
+    almaDir,
+    stateDir,
+    memoryDir,
+    dbPath,
+    compiledMemoryPath,
+    archiveDbPath,
+    statePath,
+    lockPath,
+    hot,
+    cold,
+    distill,
+  };
+}

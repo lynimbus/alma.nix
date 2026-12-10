@@ -1,0 +1,517 @@
+/**
+ * Zero-dependency MCP (Model Context Protocol) JSON-RPC 2.0 stdio server
+ * exposing hot memory blocks, Git audit/rollback, cold FTS5 verbatim search,
+ * and Obelisk-compatible query tools + readable MCP resources.
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+
+import { createObeliskQueryApi } from "./cold-store.mjs";
+import { MemoryError } from "./errors.mjs";
+import { getMemoryHistory } from "./git-store.mjs";
+import { CORE_BLOCKS, loadHotState, renderHotBlockMarkdown } from "./hot-store.mjs";
+import { retireHotEntry, rollbackHotMemory, upsertHotEntry } from "./service.mjs";
+
+export const MCP_PROTOCOL_VERSION = "2024-11-05";
+export const SERVER_INFO = {
+  name: "alma-memory",
+  version: "0.1.0",
+};
+
+export const MCP_TOOLS = [
+  {
+    name: "memory_read_blocks",
+    description:
+      "Read resident hot memory blocks (profile, preferences, decisions) with mandatory timestamps, and optionally sunken archive entries.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        block: {
+          type: "string",
+          enum: CORE_BLOCKS,
+          description: "Optional single block name; omit to read all core blocks.",
+        },
+        include_archived: {
+          type: "boolean",
+          description: "Include sunken/superseded archive entries alongside active hot entries.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "memory_upsert",
+    description:
+      "Add or explicitly override an entry in a hot memory block (profile, preferences, decisions). New conclusions replace old ones by key or `supersedes`, automatically sink superseded/stale entries to archive/, recompile MEMORY.md, and commit to Git.",
+    inputSchema: {
+      type: "object",
+      required: ["block", "key", "content"],
+      properties: {
+        block: { type: "string", enum: CORE_BLOCKS },
+        key: { type: "string", description: "Stable semantic key (e.g. nix-env, editor-choice)." },
+        content: { type: "string", description: "Concise single-line fact or active decision." },
+        timestamp: {
+          type: "string",
+          description: "Optional ISO-8601 observation timestamp (defaults to current UTC time).",
+        },
+        supersedes: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional existing keys (or block:key) invalidated by this entry.",
+        },
+        expires_at: {
+          type: "string",
+          description: "Optional ISO-8601 expiration timestamp for temporary decisions.",
+        },
+        pinned: { type: "boolean", description: "Protect entry from TTL/budget demotion." },
+        source: { type: "string", description: "Optional source reference (session_id/message_id)." },
+        force: { type: "boolean", description: "Allow overwriting a newer timestamped entry." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "memory_retire",
+    description:
+      "Explicitly invalidate/retire an active hot memory entry and move it out of the resident layer into archive/, recompiling MEMORY.md and committing to Git.",
+    inputSchema: {
+      type: "object",
+      required: ["key"],
+      properties: {
+        block: { type: "string", enum: CORE_BLOCKS },
+        key: { type: "string" },
+        reason: { type: "string", description: "Why this memory entry is no longer active." },
+        timestamp: { type: "string", description: "Optional ISO-8601 retirement timestamp." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "memory_search",
+    description:
+      "Search the cold lossless SQLite FTS5 conversation archive by keyword and/or time range, returning verbatim surrounding turns (no paraphrasing).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Keywords or phrase (supports Chinese & English)." },
+        since: { type: "string", description: "Start date/timestamp (YYYY-MM-DD or ISO-8601)." },
+        until: { type: "string", description: "End date/timestamp (YYYY-MM-DD or ISO-8601)." },
+        session_id: { type: "string" },
+        role: { type: "string", enum: ["user", "assistant"] },
+        source: { type: "string" },
+        before: { type: "integer", minimum: 0, description: "Turns before match to include." },
+        after: { type: "integer", minimum: 0, description: "Turns after match to include." },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+        include_obelisk: {
+          type: "boolean",
+          description: "Also query configured external Obelisk SQLite DB read-only.",
+        },
+        raw_fts: { type: "boolean", description: "Treat query as raw SQLite FTS5 syntax." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "memory_context",
+    description:
+      "Retrieve verbatim surrounding turns from a specific session around a message_id or turn_index.",
+    inputSchema: {
+      type: "object",
+      required: ["session_id"],
+      properties: {
+        session_id: { type: "string" },
+        message_id: { type: "string" },
+        turn_index: { type: "integer", minimum: 0 },
+        before: { type: "integer", minimum: 0 },
+        after: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: 200 },
+        offset: { type: "integer", minimum: 0 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "memory_history",
+    description: "Inspect Git commit history of the hot MemFS memory repository.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "memory_rollback",
+    description:
+      "Safely roll back hot memory blocks to a previous Git commit (creates a new restore commit without rewriting history) and recompile MEMORY.md.",
+    inputSchema: {
+      type: "object",
+      required: ["commit"],
+      properties: {
+        commit: { type: "string", description: "Target Git commit SHA or ref." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "obelisk_query",
+    description:
+      "Obelisk-compatible query interface over the cold archive (overview / sessions / search / messages / memories / read-only sql).",
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: {
+          type: "string",
+          enum: ["overview", "sessions", "search", "messages", "memories", "sql"],
+        },
+        query: { type: "string" },
+        session_id: { type: "string" },
+        message_id: { type: "string" },
+        turn_index: { type: "integer", minimum: 0 },
+        since: { type: "string" },
+        until: { type: "string" },
+        role: { type: "string" },
+        source: { type: "string" },
+        block: { type: "string", enum: CORE_BLOCKS },
+        tier: { type: "string", enum: ["hot", "archive"] },
+        before: { type: "integer", minimum: 0 },
+        after: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: 200 },
+        offset: { type: "integer", minimum: 0 },
+        sql: { type: "string", description: "Read-only SQL statement (for action='sql')." },
+        params: { type: "array", description: "Positional SQL parameters." },
+        include_obelisk: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
+export const MCP_RESOURCES = [
+  {
+    uri: "memory://compiled/MEMORY.md",
+    name: "Compiled Hot Memory (MEMORY.md)",
+    description: "Compiled resident hot memory blocks with usage instructions.",
+    mimeType: "text/markdown",
+  },
+  ...CORE_BLOCKS.map((name) => ({
+    uri: `memory://system/${name}.md`,
+    name: `Hot Block: ${name}`,
+    description: `Active resident memory block (${name}).`,
+    mimeType: "text/markdown",
+  })),
+  ...CORE_BLOCKS.map((name) => ({
+    uri: `memory://archive/${name}.md`,
+    name: `Archive Block: ${name}`,
+    description: `Superseded, retired, or sunken archive entries (${name}).`,
+    mimeType: "text/markdown",
+  })),
+];
+
+function toolResult(data) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+    structuredContent: data,
+  };
+}
+
+function dispatchToolCall(name, args, { cfg, now }) {
+  const safeArgs = args && typeof args === "object" ? args : {};
+  const obelisk = createObeliskQueryApi(cfg.archiveDbPath, {
+    obeliskDbPath: cfg.cold.obeliskDbPath,
+  });
+
+  switch (name) {
+    case "memory_read_blocks": {
+      const state = loadHotState(cfg.memoryDir, cfg.hot);
+      const selected = safeArgs.block ? [safeArgs.block] : CORE_BLOCKS;
+      const blocks = {};
+      for (const b of selected) {
+        blocks[b] = {
+          meta: state.hot[b].meta,
+          entries: state.hot[b].entries,
+          ...(safeArgs.include_archived ? { archived: state.archive[b].entries } : {}),
+        };
+      }
+      return toolResult({ blocks });
+    }
+
+    case "memory_upsert": {
+      const res = upsertHotEntry(
+        cfg,
+        {
+          block: safeArgs.block,
+          key: safeArgs.key,
+          content: safeArgs.content,
+          timestamp: safeArgs.timestamp,
+          supersedes: safeArgs.supersedes,
+          expires_at: safeArgs.expires_at,
+          pinned: safeArgs.pinned,
+          source: safeArgs.source,
+          force: safeArgs.force,
+        },
+        { now: now() },
+      );
+      return toolResult({
+        changed: res.changed,
+        summary: res.summary,
+        git: res.git,
+      });
+    }
+
+    case "memory_retire": {
+      const res = retireHotEntry(
+        cfg,
+        {
+          block: safeArgs.block,
+          key: safeArgs.key,
+          reason: safeArgs.reason,
+          timestamp: safeArgs.timestamp,
+        },
+        { now: now() },
+      );
+      return toolResult({
+        changed: res.changed,
+        summary: res.summary,
+        git: res.git,
+      });
+    }
+
+    case "memory_search": {
+      const hits = obelisk.search(safeArgs.query ?? "", {
+        since: safeArgs.since,
+        until: safeArgs.until,
+        sessionId: safeArgs.session_id,
+        role: safeArgs.role,
+        source: safeArgs.source,
+        before: safeArgs.before ?? cfg.cold.contextBefore,
+        after: safeArgs.after ?? cfg.cold.contextAfter,
+        limit: safeArgs.limit ?? 10,
+        includeObelisk: Boolean(safeArgs.include_obelisk),
+        rawFts: Boolean(safeArgs.raw_fts),
+      });
+      return toolResult({ count: hits.length, hits });
+    }
+
+    case "memory_context": {
+      const ctx = obelisk.messages(safeArgs.session_id, {
+        messageId: safeArgs.message_id,
+        turnIndex: safeArgs.turn_index,
+        before: safeArgs.before ?? cfg.cold.contextBefore,
+        after: safeArgs.after ?? cfg.cold.contextAfter,
+        limit: safeArgs.limit ?? 20,
+        offset: safeArgs.offset ?? 0,
+      });
+      return toolResult(ctx ?? { found: false, session_id: safeArgs.session_id });
+    }
+
+    case "memory_history": {
+      const commits = getMemoryHistory(cfg.memoryDir, { limit: safeArgs.limit ?? 20 });
+      return toolResult({ count: commits.length, commits });
+    }
+
+    case "memory_rollback": {
+      const res = rollbackHotMemory(cfg, safeArgs.commit);
+      return toolResult({
+        targetCommit: res.targetCommit,
+        committed: res.committed,
+        commit: res.commit,
+        message: res.message,
+      });
+    }
+
+    case "obelisk_query": {
+      const action = safeArgs.action;
+      if (action === "overview") {
+        return toolResult(
+          obelisk.overview({ includeObelisk: Boolean(safeArgs.include_obelisk) }),
+        );
+      }
+      if (action === "sessions") {
+        const sessions = obelisk.sessions({
+          source: safeArgs.source,
+          since: safeArgs.since,
+          until: safeArgs.until,
+          query: safeArgs.query,
+          limit: safeArgs.limit ?? 20,
+          offset: safeArgs.offset ?? 0,
+          includeObelisk: Boolean(safeArgs.include_obelisk),
+        });
+        return toolResult({ count: sessions.length, sessions });
+      }
+      if (action === "search") {
+        const hits = obelisk.search(safeArgs.query ?? "", {
+          since: safeArgs.since,
+          until: safeArgs.until,
+          sessionId: safeArgs.session_id,
+          role: safeArgs.role,
+          source: safeArgs.source,
+          before: safeArgs.before ?? cfg.cold.contextBefore,
+          after: safeArgs.after ?? cfg.cold.contextAfter,
+          limit: safeArgs.limit ?? 10,
+          includeObelisk: Boolean(safeArgs.include_obelisk),
+        });
+        return toolResult({ count: hits.length, hits });
+      }
+      if (action === "messages") {
+        const res = obelisk.messages(safeArgs.session_id, {
+          messageId: safeArgs.message_id,
+          turnIndex: safeArgs.turn_index,
+          before: safeArgs.before ?? cfg.cold.contextBefore,
+          after: safeArgs.after ?? cfg.cold.contextAfter,
+          limit: safeArgs.limit ?? 20,
+          offset: safeArgs.offset ?? 0,
+        });
+        return toolResult(res ?? { found: false });
+      }
+      if (action === "memories") {
+        const memories = obelisk.memories({
+          tier: safeArgs.tier,
+          block: safeArgs.block,
+          query: safeArgs.query,
+          limit: safeArgs.limit ?? 50,
+        });
+        return toolResult({ count: memories.length, memories });
+      }
+      if (action === "sql") {
+        const rows = obelisk.sql(safeArgs.sql, safeArgs.params ?? []);
+        return toolResult({ count: rows.length, rows });
+      }
+      throw new MemoryError(`unknown obelisk_query action: ${JSON.stringify(action)}`);
+    }
+
+    default:
+      throw new MemoryError(`unknown tool: ${name}`);
+  }
+}
+
+function readResource(uri, cfg) {
+  if (uri === "memory://compiled/MEMORY.md") {
+    const text = fs.existsSync(cfg.compiledMemoryPath)
+      ? fs.readFileSync(cfg.compiledMemoryPath, "utf8")
+      : "";
+    return { contents: [{ uri, mimeType: "text/markdown", text }] };
+  }
+  const match = /^memory:\/\/(system|archive)\/(profile|preferences|decisions)\.md$/.exec(uri);
+  if (!match) {
+    throw new MemoryError(`unknown resource URI: ${uri}`);
+  }
+  const [, dir, block] = match;
+  const target = path.join(cfg.memoryDir, dir, `${block}.md`);
+  let text;
+  if (fs.existsSync(target)) {
+    text = fs.readFileSync(target, "utf8");
+  } else {
+    const state = loadHotState(cfg.memoryDir, cfg.hot);
+    text = dir === "system" ? renderHotBlockMarkdown(state.hot[block]) : "";
+  }
+  return { contents: [{ uri, mimeType: "text/markdown", text }] };
+}
+
+/**
+ * Handle a single parsed JSON-RPC 2.0 request/notification object.
+ * Returns a JSON-RPC response object, or `null` for notifications.
+ */
+export function handleMcpMessage(msg, { cfg, now = () => new Date() }) {
+  if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+    return {
+      jsonrpc: "2.0",
+      id: msg?.id ?? null,
+      error: { code: -32600, message: "Invalid JSON-RPC 2.0 request" },
+    };
+  }
+
+  const isNotification = msg.id === undefined;
+  const ok = (result) => (isNotification ? null : { jsonrpc: "2.0", id: msg.id, result });
+  const fail = (code, message) =>
+    isNotification ? null : { jsonrpc: "2.0", id: msg.id, error: { code, message } };
+
+  try {
+    switch (msg.method) {
+      case "initialize":
+        return ok({
+          protocolVersion: msg.params?.protocolVersion || MCP_PROTOCOL_VERSION,
+          capabilities: {
+            tools: {},
+            resources: {},
+          },
+          serverInfo: SERVER_INFO,
+        });
+
+      case "notifications/initialized":
+      case "notifications/cancelled":
+        return null;
+
+      case "ping":
+        return ok({});
+
+      case "tools/list":
+        return ok({ tools: MCP_TOOLS });
+
+      case "tools/call": {
+        const toolName = msg.params?.name;
+        const toolArgs = msg.params?.arguments ?? {};
+        try {
+          return ok(dispatchToolCall(toolName, toolArgs, { cfg, now }));
+        } catch (err) {
+          return ok({
+            content: [{ type: "text", text: `Error: ${err?.message || String(err)}` }],
+            isError: true,
+          });
+        }
+      }
+
+      case "resources/list":
+        return ok({ resources: MCP_RESOURCES });
+
+      case "resources/read": {
+        const uri = msg.params?.uri;
+        return ok(readResource(uri, cfg));
+      }
+
+      default:
+        return fail(-32601, `Method not found: ${msg.method}`);
+    }
+  } catch (err) {
+    return fail(-32603, err?.message || String(err));
+  }
+}
+
+/**
+ * Run the newline-delimited JSON-RPC 2.0 MCP server on `input`/`output` streams.
+ */
+export function startMcpServer({
+  cfg,
+  input = process.stdin,
+  output = process.stdout,
+  now = () => new Date(),
+}) {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({ input, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (err) {
+        const parseErr = {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: `Parse error: ${err.message}` },
+        };
+        output.write(`${JSON.stringify(parseErr)}\n`);
+        return;
+      }
+      const response = handleMcpMessage(parsed, { cfg, now });
+      if (response !== null) {
+        output.write(`${JSON.stringify(response)}\n`);
+      }
+    });
+    rl.on("close", () => resolve(0));
+  });
+}

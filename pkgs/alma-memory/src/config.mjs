@@ -179,20 +179,17 @@ export function resolveConfig(overrides = {}) {
     apiUrl:
       overrides.distill?.apiUrl ??
       process.env.ALMA_MEMORY_API_URL ??
-      process.env.ALMA_DISTILL_API_URL ??
       process.env.MAGPIE_API_URL ??
       fileCfg.distill?.apiUrl ??
       DEFAULT_API_URL,
     model:
       overrides.distill?.model ??
       process.env.ALMA_MEMORY_MODEL ??
-      process.env.ALMA_DISTILL_MODEL ??
       fileCfg.distill?.model ??
       DEFAULT_MODEL,
     apiKey:
       overrides.distill?.apiKey ??
       process.env.ALMA_MEMORY_API_KEY ??
-      process.env.ALMA_DISTILL_API_KEY ??
       process.env.OPENAI_API_KEY ??
       fileCfg.distill?.apiKey ??
       null,

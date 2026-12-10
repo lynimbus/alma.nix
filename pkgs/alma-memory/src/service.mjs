@@ -430,8 +430,8 @@ export function rollbackHotMemory(cfg, commitRef) {
 }
 
 /**
- * Import a legacy monolithic MEMORY.md (from alma-memory-distill) into hot MemFS blocks.
- * Backs up the legacy file before overwriting MEMORY.md with the compiled projection.
+ * Import a pre-existing monolithic MEMORY.md into hot MemFS blocks.
+ * Backs up the original file before overwriting MEMORY.md with the compiled projection.
  */
 export function migrateLegacyMemory(
   cfg,

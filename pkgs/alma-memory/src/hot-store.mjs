@@ -841,8 +841,8 @@ export function formatHotStateForPrompt(state) {
 }
 
 /**
- * Best-effort migration helper: parse sections from a legacy MEMORY.md
- * (e.g. from alma-memory-distill) into timestamped upserts for the new blocks.
+ * Best-effort migration helper: parse sections from a pre-existing monolithic MEMORY.md
+ * into timestamped upserts for the new blocks.
  */
 export function buildMigrationPatchFromLegacyMemory(legacyMarkdown, { now = new Date() } = {}) {
   const nowDt = now instanceof Date ? now : parseStrictTimestamp(String(now), "now");

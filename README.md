@@ -1,6 +1,6 @@
 # alma.nix
 
-Standalone Nix flake for packaging **Alma**, daily backups (`alma-backup`), and the tiered hot/cold memory engine (`alma-memory`, replacing legacy `alma-memory-distill`).
+Standalone Nix flake for packaging **Alma**, daily backups (`alma-backup`), and the tiered hot/cold memory engine (`alma-memory`).
 
 ## Packages
 
@@ -10,7 +10,6 @@ Standalone Nix flake for packaging **Alma**, daily backups (`alma-backup`), and 
 - `alma-memory`: Zero-dependency Node 24 ESM tiered memory engine (`alma-memory` CLI + `alma-memory-mcp` stdio MCP server):
   - **Hot Layer (Letta Code Memory Blocks + MemFS)**: Ultra-thin Markdown blocks under `~/.config/alma/memory/system/{profile,preferences,decisions}.md` tracked by Git (auto-commit on every update, `history` & non-destructive `rollback`), mandatory ISO-8601 timestamps, explicit override/invalidation (`key` overwrite, `supersedes`, `retire`), automatic staleness/expiry/budget sinking into `memory/archive/*.md`, compiled into `~/.config/alma/MEMORY.md` with natural-use injection instructions.
   - **Cold Layer (Lossless Archive + FTS5 + Obelisk Compatibility)**: Uses Node 24 built-in `node:sqlite` + FTS5 (`~/.local/state/alma-memory/archive.sqlite`) to losslessly archive raw `chat_threads.db` turns (CJK + English search, keyword + time-range filtering, verbatim surrounding turns), exposing an Obelisk-compatible query API (`overview` / `sessions` / `search` / `messages` / `memories` / read-only `sql`) plus optional read-only external `obelisk.sqlite` federation.
-- `alma-memory-distill` *(deprecated)*: Legacy single-file rolling distiller kept for smooth migration.
 - `default`: `alma` on `x86_64-linux`, `alma-memory` on other Unix platforms.
 
 ## Home Manager Integration
@@ -59,12 +58,11 @@ Standalone Nix flake for packaging **Alma**, daily backups (`alma-backup`), and 
 
 When enabled, `programs.alma.memory` installs `alma-memory` and `alma-memory-mcp`, generates `~/.config/alma-memory/config.json` and `~/.config/alma-memory/mcp-server.json`, and sets up `alma-memory-sync.{service,timer}` on Linux.
 
-To migrate smoothly from legacy `programs.alma.memoryDistill`:
-1. Disable `programs.alma.memoryDistill.enable` and enable `programs.alma.memory.enable`.
-2. Optionally run `alma-memory migrate` to import existing sections from `MEMORY.md` into `memory/system/*.md` (a `.legacy.bak` backup is created first).
-3. Run `alma-memory sync --full-history --archive-only` to backfill the lossless cold FTS5 archive immediately without LLM calls.
+If you have an existing monolithic `~/.config/alma/MEMORY.md`:
+1. Optionally run `alma-memory migrate` to import existing sections into `memory/system/*.md` (a `.legacy.bak` backup is created first).
+2. Run `alma-memory sync --full-history --archive-only` to backfill the lossless cold FTS5 archive without LLM calls.
 
-`overlays.default` exposes `pkgs.alma`, `pkgs.alma-desktop`, `pkgs.alma-backup`, `pkgs.alma-memory`, and legacy `pkgs.alma-memory-distill`.
+`overlays.default` exposes `pkgs.alma`, `pkgs.alma-desktop`, `pkgs.alma-backup`, and `pkgs.alma-memory`.
 
 ## Tracking Upstream Releases
 

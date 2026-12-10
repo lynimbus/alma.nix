@@ -11,37 +11,9 @@ let
   flakePkgs = self.packages.${system} or { };
   defaultAlmaPkg = pkgs.alma or flakePkgs.alma or null;
   defaultBackupPkg = pkgs.alma-backup or flakePkgs.alma-backup or null;
-  defaultDistillPkg = pkgs.alma-memory-distill or flakePkgs.alma-memory-distill or null;
   defaultMemoryPkg = pkgs.alma-memory or flakePkgs.alma-memory or null;
 
   quoteSystemdArgs = lib.concatMapStringsSep " " (arg: ''"${lib.escape [ "\\" "\"" ] arg}"'');
-
-  distillArgs = [
-    "--api-url"
-    cfg.memoryDistill.apiUrl
-    "--model"
-    cfg.memoryDistill.model
-    "--rolling-days"
-    (toString cfg.memoryDistill.rollingDays)
-    "--max-rolling-chars"
-    (toString cfg.memoryDistill.maxRollingChars)
-    "--max-rolling-lines"
-    (toString cfg.memoryDistill.maxRollingLines)
-    "--max-total-chars"
-    (toString cfg.memoryDistill.maxTotalChars)
-    "--max-total-lines"
-    (toString cfg.memoryDistill.maxTotalLines)
-  ]
-  ++ lib.optionals (cfg.memoryDistill.almaDir != null) [
-    "--alma-dir"
-    cfg.memoryDistill.almaDir
-  ]
-  ++ lib.optionals (cfg.memoryDistill.stateDir != null) [
-    "--state-dir"
-    cfg.memoryDistill.stateDir
-  ]
-  ++ lib.optional cfg.memoryDistill.writeDailyLog "--write-daily-log"
-  ++ cfg.memoryDistill.extraArgs;
 
   memoryConfigJson = builtins.toJSON (
     lib.filterAttrs (_: v: v != null) {
@@ -363,109 +335,9 @@ in
         };
       };
     };
-
-    memoryDistill = {
-      enable = lib.mkEnableOption "legacy periodic memory distillation (deprecated: migrate to programs.alma.memory)";
-
-      package = lib.mkOption {
-        type = lib.types.package;
-        default = defaultDistillPkg;
-        defaultText = lib.literalExpression "pkgs.alma-memory-distill";
-        description = "The legacy alma-memory-distill package to install.";
-      };
-
-      calendar = lib.mkOption {
-        type = lib.types.str;
-        default = "*-*-* 00/6:00:00";
-        description = "Systemd OnCalendar schedule for alma-memory-distill.";
-      };
-
-      randomizedDelaySec = lib.mkOption {
-        type = lib.types.str;
-        default = "5min";
-        description = "Systemd RandomizedDelaySec for alma-memory-distill.";
-      };
-
-      apiUrl = lib.mkOption {
-        type = lib.types.str;
-        default = "http://127.0.0.1:3425/v1/chat/completions";
-        description = "OpenAI-compatible chat completions endpoint URL (Magpie).";
-      };
-
-      model = lib.mkOption {
-        type = lib.types.str;
-        default = "group/all-fast-pool";
-        description = "Model identifier used for memory distillation.";
-      };
-
-      almaDir = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        description = "Optional override for Alma config directory.";
-      };
-
-      stateDir = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        description = "Optional override for alma-memory-distill state directory.";
-      };
-
-      rollingDays = lib.mkOption {
-        type = lib.types.ints.positive;
-        default = 7;
-        description = "Number of days retained in the rolling summary section.";
-      };
-
-      maxRollingChars = lib.mkOption {
-        type = lib.types.ints.positive;
-        default = 2400;
-        description = "Character budget for the rolling 7-day summary section.";
-      };
-
-      maxRollingLines = lib.mkOption {
-        type = lib.types.ints.positive;
-        default = 60;
-        description = "Line budget for the rolling 7-day summary section.";
-      };
-
-      maxTotalChars = lib.mkOption {
-        type = lib.types.ints.positive;
-        default = 12000;
-        description = "Total character budget for MEMORY.md.";
-      };
-
-      maxTotalLines = lib.mkOption {
-        type = lib.types.ints.positive;
-        default = 220;
-        description = "Total line budget for MEMORY.md.";
-      };
-
-      writeDailyLog = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-        description = "Whether to also append factual daily log bullets to memory/YYYY-MM-DD.md.";
-      };
-
-      extraArgs = lib.mkOption {
-        type = lib.types.listOf lib.types.str;
-        default = [ ];
-        description = "Additional CLI arguments passed to alma-memory-distill.";
-      };
-    };
   };
 
   config = lib.mkMerge [
-    {
-      assertions = [
-        {
-          assertion = !(cfg.memory.enable && cfg.memoryDistill.enable);
-          message = "programs.alma.memory and legacy programs.alma.memoryDistill both write MEMORY.md and cannot be enabled at the same time; disable memoryDistill and run `alma-memory migrate` if importing an existing MEMORY.md.";
-        }
-      ];
-
-      warnings = lib.optional cfg.memoryDistill.enable "programs.alma.memoryDistill is deprecated; switch to programs.alma.memory for Git-tracked hot memory blocks, cold FTS5 archive, and CLI/MCP entry points.";
-    }
-
     (lib.mkIf cfg.enable {
       home.packages = [ cfg.package ];
 
@@ -554,32 +426,6 @@ in
             };
             Install.WantedBy = [ "timers.target" ];
           };
-    })
-
-    (lib.mkIf cfg.memoryDistill.enable {
-      home.packages = [ cfg.memoryDistill.package ];
-
-      systemd.user.services.alma-memory-distill = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
-        Unit = {
-          Description = "Distill Alma chat history into MEMORY.md (legacy)";
-          After = [ "network-online.target" ];
-        };
-        Service = {
-          Type = "oneshot";
-          ExecStart = "${cfg.memoryDistill.package}/bin/alma-memory-distill ${quoteSystemdArgs distillArgs}";
-        };
-      };
-
-      systemd.user.timers.alma-memory-distill = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
-        Unit.Description = "Periodic Alma memory distillation (legacy)";
-        Timer = {
-          OnCalendar = cfg.memoryDistill.calendar;
-          Persistent = true;
-          RandomizedDelaySec = cfg.memoryDistill.randomizedDelaySec;
-          AccuracySec = "1m";
-        };
-        Install.WantedBy = [ "timers.target" ];
-      };
     })
   ];
 }

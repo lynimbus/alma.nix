@@ -19,7 +19,11 @@ Standalone Nix flake for packaging **Alma**, daily backups (`alma-backup`), and 
 ```nix
 {
   inputs.alma-nix = {
-    url = "github:lynimbus/alma.nix";
+    # `git+https` rather than `github:`: the `github:` fetcher resolves refs
+    # through api.github.com, which is anonymous here and caps at 60 requests
+    # per hour per IP, so `nix flake update` fails with HTTP 403 on shared
+    # addresses. The git fetcher talks to github.com directly.
+    url = "git+https://github.com/lynimbus/alma.nix";
     inputs.nixpkgs.follows = "nixpkgs";
   };
 
@@ -66,7 +70,14 @@ If you have an existing monolithic `~/.config/alma/MEMORY.md`:
 
 ## Tracking Upstream Releases
 
-`alma.nix` tracks `yetone/alma-releases` via its non-flake `alma-release` input (`file+https://api.github.com/repos/yetone/alma-releases/releases/latest`), parsing `tag_name`, `browser_download_url`, and `digest` in pure Nix eval.
+`alma.nix` tracks the desktop release channel via its non-flake `alma-release` input, which is Alma's own electron-updater feed at the fixed name `https://updates.alma.now/latest-linux.yml`. It is a plain static file on a CDN, so updating needs no token and no GitHub API quota, and the flake reads `version:` and the zip's `sha512` out of it in pure Nix eval and passes the digest to `fetchurl` as an SRI hash. The archive itself is pinned to the immutable tag URL `https://github.com/yetone/alma-releases/releases/download/v<version>/alma-<version>-linux-x64.zip`, which is what the feed's digest describes.
+
+GitHub-hosted feeds do not work here and were each tried and dropped:
+
+- `api.github.com/repos/yetone/alma-releases/releases/latest` is rate limited to 60 requests per hour per IP, and Nix sends no `access-tokens` to it because that setting only applies to its GitHub fetcher.
+- `github.com/yetone/alma-releases/releases/latest/download/latest-linux.yml` redirects to whatever GitHub marks as "Latest", and upstream shares the repository with the mobile app: once an `android-v8.x` release took that slot, the redirect started pointing at a release that has no `latest-linux.yml`, so updates broke with HTTP 404 and Nix silently reused the cached release.
+
+`updates.alma.now` carries desktop releases only, so it cannot be shadowed by a mobile release.
 
 This repository intentionally does **not** commit `flake.lock` (it is listed in `.gitignore`). Downstream flakes only need to declare the single `alma-nix` input above; running `nix flake update alma-nix` or `nix flake update` in your downstream flake automatically resolves and locks the latest upstream `alma-release` into the downstream `flake.lock`.
 

@@ -37,8 +37,9 @@
   wtype,
   # The release archive is the only source: it carries the native shell, the
   # node server with its prebuilt native modules, and the renderer bundle, none
-  # of which is built here. Flake builds pass version, url and sha256 parsed
-  # from the locked alma-release input; defaults keep standalone callPackage working.
+  # of which is built here. Flake builds pass version, url and the archive's
+  # sha512 hash parsed from the locked alma-release input; defaults keep
+  # standalone callPackage working.
   version ? "0.4.1906",
   url ? "https://github.com/yetone/alma-releases/releases/download/v${version}/alma-${version}-linux-x64.zip",
   sha256 ? null,

@@ -66,7 +66,7 @@ If you have an existing monolithic `~/.config/alma/MEMORY.md`:
 
 ## Tracking Upstream Releases
 
-`alma.nix` tracks `yetone/alma-releases` via its non-flake `alma-release` input (`file+https://api.github.com/repos/yetone/alma-releases/releases/latest`), parsing `tag_name`, `browser_download_url`, and `digest` in pure Nix eval.
+`alma.nix` tracks `yetone/alma-releases` via its non-flake `alma-release` input, which is electron-updater's feed at the fixed name `https://github.com/yetone/alma-releases/releases/latest/download/latest-linux.yml`. That redirects to the newest release without a GitHub API request, so updating needs no token and no anonymous API quota; the flake reads `version:` and the zip's `sha512` out of it in pure Nix eval and passes the digest to `fetchurl` as an SRI hash.
 
 This repository intentionally does **not** commit `flake.lock` (it is listed in `.gitignore`). Downstream flakes only need to declare the single `alma-nix` input above; running `nix flake update alma-nix` or `nix flake update` in your downstream flake automatically resolves and locks the latest upstream `alma-release` into the downstream `flake.lock`.
 

@@ -1,55 +1,24 @@
 {
   description = "Standalone Nix flake for Alma packaging, backup, and tiered hot/cold memory";
 
+  # Upstream is not an input. A release archive lives at a fixed URL whose
+  # contents change with every release, and a flake lock can only pin such a
+  # URL by the hash of what it served, so the lock would go stale the moment
+  # upstream published and every rebuild after that would fail on a narHash
+  # mismatch. The release is pinned by `version` and `hash` in pkgs/alma.nix
+  # instead, which eval reads without touching the network; ./update.sh moves
+  # the pin.
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
-
-    # electron-updater's feed for the newest Alma release. Its asset has a fixed
-    # name behind the `releases/latest/download/` redirect, so updating this
-    # input is a plain CDN download. The api.github.com `releases/latest` JSON
-    # this used to point at is anonymous (nix applies access-tokens only in its
-    # GitHub fetcher) and rate limited to 60 requests per hour per IP, which on
-    # a shared address made updates fall back to the cached release.
-    alma-release = {
-      url = "file+https://github.com/yetone/alma-releases/releases/latest/download/latest-linux.yml";
-      flake = false;
-    };
   };
 
   outputs =
     {
       self,
       nixpkgs,
-      alma-release,
     }:
     let
       lib = nixpkgs.lib;
-      release = builtins.readFile alma-release;
-
-      # The input is YAML and Nix reads no YAML, so take only the two scalars
-      # this file needs: `version:` at the top and, in the `files:` list, the
-      # sha512 on the line below the `  - url: <zip>` line that names the zip.
-      releaseLines = lib.splitString "\n" release;
-      releaseLine = re: lib.findFirst (l: builtins.match re l != null) "" releaseLines;
-
-      almaVersion = lib.removePrefix "v" (
-        builtins.head (builtins.match "version: (.*)" (releaseLine "version: .*"))
-      );
-      almaAssetName = "alma-${almaVersion}-linux-x64.zip";
-      almaAssetBlock = lib.findFirst (block: lib.hasPrefix "${almaAssetName}\n" block) null (
-        builtins.filter builtins.isString (lib.drop 1 (builtins.split "\n  - url: " release))
-      );
-      almaSha512 =
-        if almaAssetBlock == null then
-          throw "alma-release (${almaVersion}) does not list ${almaAssetName}"
-        else
-          let
-            digest = builtins.match ".*\n[ \t]*sha512: ([A-Za-z0-9+/=]+)\n.*" almaAssetBlock;
-          in
-          if digest == null then
-            throw "alma-release asset ${almaAssetName} has no sha512 in latest-linux.yml"
-          else
-            builtins.head digest;
 
       systems = [
         "x86_64-linux"
@@ -62,13 +31,7 @@
       mkPkgsForOverlay =
         final: prev:
         let
-          alma = final.callPackage ./pkgs/alma.nix {
-            version = almaVersion;
-            url = "https://github.com/yetone/alma-releases/releases/download/v${almaVersion}/${almaAssetName}";
-            # The feed publishes the digest as bare base64 sha512; prefixed as
-            # SRI it is the value fetchurl verifies the archive against.
-            hash = "sha512-${almaSha512}";
-          };
+          alma = final.callPackage ./pkgs/alma.nix { };
           alma-desktop = final.callPackage ./pkgs/alma-desktop.nix { inherit alma; };
           alma-backup = final.callPackage ./pkgs/alma-backup { };
           alma-memory = final.callPackage ./pkgs/alma-memory { };

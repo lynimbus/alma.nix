@@ -4,7 +4,7 @@ Standalone Nix flake for packaging **Alma**, daily backups (`alma-backup`), and 
 
 ## Packages
 
-- `alma` (`x86_64-linux`): Alma CLI (`alma`) and GUI (`alma-desktop`) with `grim`/`wtype` runtime dependencies and `passthru.bump`.
+- `alma` (`x86_64-linux`): Alma CLI (`alma`) and GUI (`alma-desktop`) with `grim`/`wtype` runtime dependencies; pinned in `pkgs/alma.nix`, bumped by `./update.sh`.
 - `alma-desktop` (`x86_64-linux`): Desktop GUI entry point (`meta.mainProgram = "alma-desktop"`).
 - `alma-backup`: Incremental whitelist sync + `sqlite3 .backup` snapshot to Git (`ALMA_BACKUP_REPO`, `ALMA_BACKUP_BRANCH`). Excludes nested `.git` directories inside `memory/`.
 - `alma-memory`: Zero-dependency Node 24 ESM tiered memory engine (`alma-memory` CLI + `alma-memory-mcp` stdio MCP server):
@@ -66,16 +66,9 @@ If you have an existing monolithic `~/.config/alma/MEMORY.md`:
 
 ## Tracking Upstream Releases
 
-`alma.nix` tracks `yetone/alma-releases` via its non-flake `alma-release` input, which is electron-updater's feed at the fixed name `https://github.com/yetone/alma-releases/releases/latest/download/latest-linux.yml`. That redirects to the newest release without a GitHub API request, so updating needs no token and no anonymous API quota; the flake reads `version:` and the zip's `sha512` out of it in pure Nix eval and passes the digest to `fetchurl` as an SRI hash.
+The release is pinned by `version` and `hash` in `pkgs/alma.nix`; `./update.sh` moves the pin. It reads electron-updater's feed, the fixed-name `latest-linux.yml` behind the `releases/latest/download/` redirect, so it needs no GitHub API request, no token and no anonymous API quota; the archive's sha512 digest is published in that same feed, so a bump transfers a few KB instead of the 300MB archive. Pass `--build` to build the new pin afterwards.
 
-This repository intentionally does **not** commit `flake.lock` (it is listed in `.gitignore`). Downstream flakes only need to declare the single `alma-nix` input above; running `nix flake update alma-nix` or `nix flake update` in your downstream flake automatically resolves and locks the latest upstream `alma-release` into the downstream `flake.lock`.
-
-When running checks or builds directly inside this repository without writing a lock file:
-
-```bash
-nix flake check --no-write-lock-file
-nix build .#alma-memory --no-write-lock-file
-```
+A release archive is not a flake input on purpose: its URL is fixed while its contents change with every release, so a lock could only pin it by the hash of what it served the day the lock was written, and every rebuild after upstream published the next release would fail on a narHash mismatch. Pinning in the package keeps eval pure, `flake.lock` stays a plain nixpkgs lock, and it is committed like any other file.
 
 ## Standalone Usage (`alma-memory`, No NixOS Required)
 

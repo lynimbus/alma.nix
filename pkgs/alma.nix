@@ -37,22 +37,18 @@
   wtype,
   # The release archive is the only source: it carries the native shell, the
   # node server with its prebuilt native modules, and the renderer bundle, none
-  # of which is built here. Flake builds pass version, url and the archive's
-  # sha512 hash parsed from the locked alma-release input; defaults keep
-  # standalone callPackage working.
-  version ? "0.4.1906",
+  # of which is built here. These two values are the pin, and ./update.sh is
+  # what moves it. Keeping the pin here rather than in a flake input is the
+  # point: eval reads no network, so a rebuild never depends on upstream having
+  # published nothing since the lock was written.
+  version ? "0.4.2597",
   url ? "https://github.com/yetone/alma-releases/releases/download/v${version}/alma-${version}-linux-x64.zip",
-  sha256 ? null,
-  hash ? "sha256-EECmw5yj4yM9qkHCGbOPw+pQ7SXqr2kd56cclQZu7II=",
+  # SRI sha512, the digest latest-linux.yml publishes for this archive.
+  hash ? "sha512-UCeRCTAzyE6CtWJp8QfkfkQY8Z0JfO8JcL2UOnRTmkUoxJAyidksHRlXbJrdKfJAOU3+oqwzYosObr8PHGUJ1A==",
 }:
 
 let
-  src = fetchurl (
-    {
-      inherit url;
-    }
-    // (if sha256 != null then { inherit sha256; } else { inherit hash; })
-  );
+  src = fetchurl { inherit url hash; };
 
   # The release's two big binaries need different patchelf: 0.15.2 writes a
   # --set-rpath into the ~77MB Go shell that leaves it dying with SIGSEGV,
@@ -243,13 +239,6 @@ stdenvNoCC.mkDerivation {
 
     runHook postInstallCheck
   '';
-
-  # Upstream shares yetone/alma-releases across desktop (v0.4.x) and mobile
-  # (android-v6.x) releases; restrict nix-update to desktop tags.
-  passthru.bump = [
-    "--version-regex=^v([0-9.]+)$"
-    "--build"
-  ];
 
   meta = {
     description = "Agent harness and GUI client for Claude Code, Codex, Antigravity and pi";

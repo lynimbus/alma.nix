@@ -26,10 +26,24 @@ export const DEFAULT_HOT_CONFIG = {
   gitAuthorEmail: "alma-memory@local",
 };
 
+export const DEFAULT_COLD_SELECTOR_CONFIG = {
+  enabled: true,
+  mode: "heuristic",
+  maxCandidates: 20,
+  maxSelected: 5,
+  snippetChars: 240,
+  minScore: 0.15,
+  apiUrl: null,
+  model: null,
+  apiKey: null,
+  timeout: 15,
+};
+
 export const DEFAULT_COLD_CONFIG = {
   contextBefore: 2,
   contextAfter: 2,
   obeliskDbPath: null,
+  selector: DEFAULT_COLD_SELECTOR_CONFIG,
 };
 
 export const DEFAULT_DISTILL_CONFIG = {
@@ -166,11 +180,51 @@ export function resolveConfig(overrides = {}) {
     fileCfg.cold?.obeliskDbPath ??
     null;
 
+  const fileSelector = fileCfg.cold?.selector ?? {};
+  const overrideSelector = overrides.cold?.selector ?? {};
+  const envSelectorMode = process.env.ALMA_MEMORY_SELECTOR_MODE;
+  const selectorMode =
+    overrideSelector.mode ??
+    envSelectorMode ??
+    fileSelector.mode ??
+    DEFAULT_COLD_SELECTOR_CONFIG.mode;
+  const selectorEnabled =
+    overrideSelector.enabled ??
+    (overrideSelector.enable !== undefined ? overrideSelector.enable : undefined) ??
+    fileSelector.enabled ??
+    (fileSelector.enable !== undefined ? fileSelector.enable : undefined) ??
+    DEFAULT_COLD_SELECTOR_CONFIG.enabled;
+
+  const selector = {
+    ...DEFAULT_COLD_SELECTOR_CONFIG,
+    ...fileSelector,
+    ...overrideSelector,
+    enabled: Boolean(selectorEnabled) && selectorMode !== "off",
+    mode: selectorMode,
+    apiUrl:
+      overrideSelector.apiUrl ??
+      process.env.ALMA_MEMORY_SELECTOR_API_URL ??
+      fileSelector.apiUrl ??
+      null,
+    model:
+      overrideSelector.model ??
+      process.env.ALMA_MEMORY_SELECTOR_MODEL ??
+      fileSelector.model ??
+      null,
+    apiKey:
+      overrideSelector.apiKey ??
+      process.env.ALMA_MEMORY_SELECTOR_API_KEY ??
+      fileSelector.apiKey ??
+      null,
+  };
+  delete selector.enable;
+
   const cold = {
     ...DEFAULT_COLD_CONFIG,
     ...(fileCfg.cold ?? {}),
     ...(overrides.cold ?? {}),
     obeliskDbPath: coldRawObelisk ? path.resolve(expandUserPath(coldRawObelisk)) : null,
+    selector,
   };
 
   const distill = {

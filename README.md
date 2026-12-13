@@ -9,7 +9,7 @@ Standalone Nix flake for packaging **Alma**, daily backups (`alma-backup`), and 
 - `alma-backup`: Incremental whitelist sync + `sqlite3 .backup` snapshot to Git (`ALMA_BACKUP_REPO`, `ALMA_BACKUP_BRANCH`). Excludes nested `.git` directories inside `memory/`.
 - `alma-memory`: Zero-dependency Node 24 ESM tiered memory engine (`alma-memory` CLI + `alma-memory-mcp` stdio MCP server):
   - **Hot Layer (Letta Code Memory Blocks + MemFS)**: Ultra-thin Markdown blocks under `~/.config/alma/memory/system/{profile,preferences,decisions}.md` tracked by Git (auto-commit on every update, `history` & non-destructive `rollback`), mandatory ISO-8601 timestamps, explicit override/invalidation (`key` overwrite, `supersedes`, `retire`), automatic staleness/expiry/budget sinking into `memory/archive/*.md`, compiled into `~/.config/alma/MEMORY.md` with natural-use injection instructions.
-  - **Cold Layer (Lossless Archive + FTS5 + Obelisk Compatibility)**: Uses Node 24 built-in `node:sqlite` + FTS5 (`~/.local/state/alma-memory/archive.sqlite`) to losslessly archive raw `chat_threads.db` turns (CJK + English search, keyword + time-range filtering, verbatim surrounding turns), exposing an Obelisk-compatible query API (`overview` / `sessions` / `search` / `messages` / `memories` / read-only `sql`) plus optional read-only external `obelisk.sqlite` federation.
+  - **Cold Layer (Lossless Archive + FTS5 + Obelisk Federation + Relevance Selector)**: Uses Node 24 built-in `node:sqlite` + FTS5 (`~/.local/state/alma-memory/archive.sqlite`) to losslessly archive raw `chat_threads.db` turns (CJK + English search, keyword + time-range filtering, verbatim surrounding turns), exposes an Obelisk-compatible query API (`overview` / `sessions` / `search` / `messages` / `memories` / read-only `sql`), automatically federates read-only with an external `obelisk.sqlite` (`cold.obeliskDbPath`), and runs a Claude Code `memorySelector`-inspired lightweight relevance filter & summary (fast LLM side-query with zero-network heuristic fallback).
 - `default`: `alma` on `x86_64-linux`, `alma-memory` on other Unix platforms.
 
 ## Home Manager Integration
@@ -51,8 +51,13 @@ Standalone Nix flake for packaging **Alma**, daily backups (`alma-backup`), and 
         cold = {
           contextBefore = 2;
           contextAfter = 2;
-          # Optional read-only federation with an external Obelisk DB:
+          # Optional read-only federation with an external Obelisk DB (auto-queried when set):
           # obeliskDbPath = "~/.obelisk/obelisk.sqlite";
+          selector = {
+            enable = true;
+            mode = "auto"; # "auto" (LLM + heuristic fallback) | "heuristic" | "llm" | "off"
+            maxSelected = 5;
+          };
         };
       };
     };

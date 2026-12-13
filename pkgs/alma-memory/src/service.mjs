@@ -11,6 +11,7 @@ import path from "node:path";
 import {
   createObeliskQueryApi,
   getColdArchiveStats,
+  getExternalObeliskOverview,
   ingestIntoColdArchive,
   syncHotStateToColdMemories,
   withColdDb,
@@ -81,6 +82,9 @@ function persistAndPublishHotState(cfg, hotState, action, summary, { commitMessa
     syncHotStateToColdMemories(db, hotState);
     coldStats = getColdArchiveStats(db);
   });
+  if (coldStats && cfg.cold.obeliskDbPath) {
+    coldStats.externalObelisk = getExternalObeliskOverview(cfg.cold.obeliskDbPath);
+  }
 
   const compiled = compileHotMemoryMarkdown(hotState, {
     coldStats,
@@ -219,10 +223,14 @@ export async function runDistill(
   });
 
   if (dryRun) {
+    const coldStats = fs.existsSync(cfg.archiveDbPath)
+      ? withColdDb(cfg.archiveDbPath, (db) => getColdArchiveStats(db))
+      : null;
+    if (coldStats && cfg.cold.obeliskDbPath) {
+      coldStats.externalObelisk = getExternalObeliskOverview(cfg.cold.obeliskDbPath);
+    }
     const compiledPreview = compileHotMemoryMarkdown(nextHotState, {
-      coldStats: fs.existsSync(cfg.archiveDbPath)
-        ? withColdDb(cfg.archiveDbPath, (db) => getColdArchiveStats(db))
-        : null,
+      coldStats,
       hotConfig: cfg.hot,
     });
     return {
@@ -392,6 +400,9 @@ export function compileMemoryBlocks(cfg, { commitManualEdits = false } = {}) {
         coldStats = getColdArchiveStats(db);
       });
     }
+    if (coldStats && cfg.cold.obeliskDbPath) {
+      coldStats.externalObelisk = getExternalObeliskOverview(cfg.cold.obeliskDbPath);
+    }
     const compiled = compileHotMemoryMarkdown(current, { coldStats, hotConfig: cfg.hot });
     atomicWriteText(cfg.compiledMemoryPath, compiled);
 
@@ -419,6 +430,9 @@ export function rollbackHotMemory(cfg, commitRef) {
       syncHotStateToColdMemories(db, restored);
       coldStats = getColdArchiveStats(db);
     });
+    if (coldStats && cfg.cold.obeliskDbPath) {
+      coldStats.externalObelisk = getExternalObeliskOverview(cfg.cold.obeliskDbPath);
+    }
     const compiled = compileHotMemoryMarkdown(restored, { coldStats, hotConfig: cfg.hot });
     atomicWriteText(cfg.compiledMemoryPath, compiled);
     return {
@@ -519,7 +533,9 @@ export function getMemoryStatus(cfg) {
         sources: [],
         hotMemoryCount: 0,
         archivedMemoryCount: 0,
-        externalObelisk: null,
+        externalObelisk: cfg.cold.obeliskDbPath
+          ? getExternalObeliskOverview(cfg.cold.obeliskDbPath)
+          : null,
       };
 
   return {

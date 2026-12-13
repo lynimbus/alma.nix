@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 
@@ -168,7 +169,10 @@ test("MCP stdio server handles initialize, tools/list, tools/call (hot+git+cold+
 
     const searchData = byId.get(4).result.structuredContent;
     assert.equal(searchData.count, 1);
+    assert.equal(searchData.selector.enabled, true);
+    assert.match(searchData.summary, /从 1 条冷层候选中筛选出 1 条高相关记录/);
     assert.equal(searchData.hits[0].match.message_id, "mm1");
+    assert.ok(searchData.hits[0].selection.score > 0);
     assert.equal(searchData.hits[0].context.length, 3);
     assert.match(searchData.hits[0].context[0].content, /前导轮次/);
     assert.match(searchData.hits[0].context[2].content, /后续轮次/);
@@ -243,9 +247,12 @@ test("CLI supports config.json, set/blocks/retire/search/context/obelisk/history
 
     const search = await run(["search", "JSON-RPC", "--json"]);
     assert.equal(search.code, 0, search.stderr);
-    const hits = JSON.parse(search.stdout);
-    assert.equal(hits.length, 1);
-    assert.equal(hits[0].context.length, 3);
+    const searchRes = JSON.parse(search.stdout);
+    assert.equal(searchRes.count, 1);
+    assert.equal(searchRes.selector.enabled, true);
+    assert.match(searchRes.summary, /冷层候选/);
+    assert.equal(searchRes.hits.length, 1);
+    assert.equal(searchRes.hits[0].context.length, 3);
 
     const obOverview = await run(["obelisk", "overview"]);
     assert.equal(obOverview.code, 0, obOverview.stderr);
@@ -260,5 +267,167 @@ test("CLI supports config.json, set/blocks/retire/search/context/obelisk/history
     const statusData = JSON.parse(status.stdout);
     assert.equal(statusData.hot.blocks.preferences.entries, 1);
     assert.equal(statusData.cold.messageCount, 3);
+  });
+});
+
+test("MCP and CLI auto-federate external cold.obeliskDbPath with relevance selector summaries and Obelisk session context", async () => {
+  await withTempEnv(async ({ root, almaDir, stateDir }) => {
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const odb = new DatabaseSync(obeliskDbPath);
+    odb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, started_at TEXT, ended_at TEXT);
+      CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT);
+      CREATE VIRTUAL TABLE messages_fts USING fts5(text, tokenize='unicode61');
+    `);
+    odb
+      .prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)")
+      .run("ext-s1", "claude", "Claude MCP 调试", "2026-12-10T02:00:00Z", "2026-12-10T02:02:00Z");
+    odb
+      .prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?)")
+      .run("em0", "ext-s1", "user", "排查 JSON-RPC MCP 冷层检索与 Obelisk 联合查询。", "2026-12-10T02:00:00Z");
+    odb
+      .prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?)")
+      .run("em1", "ext-s1", "assistant", "已确认 JSON-RPC 2.0 服务端会自动联合检索 Obelisk 外部库。", "2026-12-10T02:01:00Z");
+    odb.exec("INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages;");
+    odb.close();
+
+    const configPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        almaDir,
+        stateDir,
+        cold: {
+          contextBefore: 1,
+          contextAfter: 1,
+          obeliskDbPath,
+          selector: { enabled: true, mode: "heuristic", maxSelected: 5 },
+        },
+      }),
+      "utf8",
+    );
+
+    const cfg = resolveConfig({ configPath });
+
+    // 1. MCP stdio server with configured obeliskDbPath + custom LLM selector test.
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const responses = [];
+    let buf = "";
+    output.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.trim()) responses.push(JSON.parse(line));
+      }
+    });
+
+    const serverDone = startMcpServer({
+      cfg,
+      input,
+      output,
+      now: () => new Date("2026-12-10T09:00:00Z"),
+      callSelectorApi: async (manifest) => {
+        const extItem = manifest.find((m) => m.source === "obelisk:claude");
+        return {
+          selected: extItem
+            ? [
+                {
+                  id: extItem.id,
+                  relevance: 0.96,
+                  reason: "外部 Obelisk 记录直接说明了 MCP 联合检索行为",
+                  summary: "Claude 会话确认 JSON-RPC 服务端自动联合检索外部 Obelisk 库。",
+                },
+              ]
+            : [],
+          overview: "LLM selector 筛选出 1 条外部 Obelisk 高相关记录。",
+        };
+      },
+    });
+
+    const send = (obj) => input.write(`${JSON.stringify(obj)}\n`);
+    send({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "memory_search", arguments: { query: "JSON-RPC", summary_only: true } },
+    });
+    send({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "memory_search",
+        arguments: { query: "JSON-RPC", selector_mode: "llm", summary_only: false },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "memory_context",
+        arguments: { session_id: "ext-s1", message_id: "em0", before: 0, after: 1 },
+      },
+    });
+    input.end();
+    await serverDone;
+
+    const byId = new Map(responses.map((r) => [r.id, r]));
+    const autoFed = byId.get(1).result.structuredContent;
+    assert.equal(autoFed.count, 2);
+    assert.ok(autoFed.hits.some((h) => h.source === "alma"));
+    assert.ok(autoFed.hits.some((h) => h.source === "obelisk:claude"));
+    assert.equal(autoFed.hits[0].context, undefined); // summary_only omitted full context
+
+    const llmFed = byId.get(2).result.structuredContent;
+    assert.equal(llmFed.selector.mode, "llm");
+    assert.equal(llmFed.count, 1);
+    assert.equal(llmFed.hits[0].source, "obelisk:claude");
+    assert.match(llmFed.summary, /LLM selector 筛选出 1 条/);
+    assert.ok(Array.isArray(llmFed.hits[0].context));
+
+    const extCtx = byId.get(3).result.structuredContent;
+    assert.equal(extCtx.session.source, "obelisk:claude");
+    assert.equal(extCtx.messages.length, 2);
+
+    // 2. CLI auto-federation, --local-only, --summary-only, context, and compiled MEMORY.md index.
+    const run = async (args) => {
+      const out = [];
+      const err = [];
+      const code = await main(["--config", configPath, ...args], {
+        log: (line) => out.push(line),
+        errorLog: (line) => err.push(line),
+        now: () => new Date("2026-12-10T09:00:00Z"),
+      });
+      return { code, stdout: out.join("\n"), stderr: err.join("\n") };
+    };
+
+    const cliFed = await run(["search", "JSON-RPC", "--json"]);
+    assert.equal(cliFed.code, 0, cliFed.stderr);
+    const cliFedData = JSON.parse(cliFed.stdout);
+    assert.equal(cliFedData.count, 2);
+    assert.ok(cliFedData.hits.some((h) => h.source === "obelisk:claude"));
+
+    const cliLocalOnly = await run(["search", "JSON-RPC", "--local-only", "--json"]);
+    assert.equal(cliLocalOnly.code, 0, cliLocalOnly.stderr);
+    const cliLocalData = JSON.parse(cliLocalOnly.stdout);
+    assert.equal(cliLocalData.count, 1);
+    assert.equal(cliLocalData.hits[0].source, "alma");
+
+    const cliHumanSummary = await run(["search", "JSON-RPC", "--summary-only"]);
+    assert.equal(cliHumanSummary.code, 0, cliHumanSummary.stderr);
+    assert.match(cliHumanSummary.stdout, /冷层检索摘要/);
+    assert.match(cliHumanSummary.stdout, /obelisk:claude/);
+
+    const cliExtCtx = await run(["context", "ext-s1", "--message", "em0", "--json"]);
+    assert.equal(cliExtCtx.code, 0, cliExtCtx.stderr);
+    assert.equal(JSON.parse(cliExtCtx.stdout).session.source, "obelisk:claude");
+
+    const cliCompile = await run(["compile"]);
+    assert.equal(cliCompile.code, 0, cliCompile.stderr);
+    const compiledMd = fs.readFileSync(cfg.compiledMemoryPath, "utf8");
+    assert.match(compiledMd, /外部 Obelisk 补充库/);
   });
 });

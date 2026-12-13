@@ -43,6 +43,19 @@ let
           contextAfter
           obeliskDbPath
           ;
+        selector = lib.filterAttrs (_: v: v != null) {
+          enabled = cfg.memory.cold.selector.enable;
+          inherit (cfg.memory.cold.selector)
+            mode
+            maxCandidates
+            maxSelected
+            snippetChars
+            minScore
+            apiUrl
+            model
+            timeout
+            ;
+        };
       };
       distill = {
         inherit (cfg.memory.distill)
@@ -323,7 +336,68 @@ in
         obeliskDbPath = lib.mkOption {
           type = lib.types.nullOr lib.types.str;
           default = null;
-          description = "Optional path to an external Obelisk SQLite DB (e.g. ~/.obelisk/obelisk.sqlite) for read-only federated queries.";
+          description = "Optional path to an external Obelisk SQLite DB (e.g. ~/.obelisk/obelisk.sqlite) automatically federated read-only as a cold-layer retrieval supplement.";
+        };
+
+        selector = {
+          enable = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            description = "Whether to enable Claude Code memorySelector-style lightweight relevance filtering and summary on cold search.";
+          };
+
+          mode = lib.mkOption {
+            type = lib.types.enum [
+              "auto"
+              "heuristic"
+              "llm"
+              "off"
+            ];
+            default = "auto";
+            description = "Relevance selector mode: 'auto' tries the fast LLM side-query with automatic local heuristic fallback, 'heuristic' runs purely locally with zero API calls, 'llm' uses LLM selection, and 'off' disables selection.";
+          };
+
+          maxCandidates = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 20;
+            description = "Maximum cold candidate hits fetched across local archive and external Obelisk DB before relevance filtering.";
+          };
+
+          maxSelected = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 5;
+            description = "Maximum relevant cold hits kept by the selector.";
+          };
+
+          snippetChars = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 240;
+            description = "Maximum snippet characters per candidate included in the lightweight selector manifest.";
+          };
+
+          minScore = lib.mkOption {
+            type = lib.types.float;
+            default = 0.15;
+            description = "Minimum heuristic relevance score threshold (0.0 to 1.0) for filtering weak keyword matches.";
+          };
+
+          apiUrl = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Optional override for the selector OpenAI-compatible chat completions URL (defaults to distill.apiUrl).";
+          };
+
+          model = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Optional override for the fast model used by the selector side-query (defaults to distill.model).";
+          };
+
+          timeout = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 15;
+            description = "HTTP timeout in seconds for the lightweight LLM selector side-query.";
+          };
         };
       };
 

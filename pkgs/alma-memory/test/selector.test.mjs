@@ -1,0 +1,383 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+
+import { createObeliskQueryApi, ingestIntoColdArchive, withColdDb } from "../src/cold-store.mjs";
+import { resolveConfig } from "../src/config.mjs";
+import {
+  buildCandidateId,
+  buildCandidateManifest,
+  callColdMemorySelectorApi,
+  searchColdWithSelector,
+  selectColdHitsHeuristic,
+  selectRelevantColdHits,
+} from "../src/selector.mjs";
+
+function makeHit({
+  source = "alma",
+  sessionId = "s1",
+  sessionTitle = "Session",
+  messageId = "m1",
+  turnIndex = 0,
+  role = "user",
+  createdAt = "2026-12-10T10:00:00Z",
+  content = "",
+  rank = -2.5,
+  context = null,
+}) {
+  return {
+    source,
+    session_id: sessionId,
+    session_title: sessionTitle,
+    match: {
+      message_id: messageId,
+      turn_index: turnIndex,
+      role,
+      created_at: createdAt,
+      content,
+      model: null,
+      rank,
+    },
+    context:
+      context ?? [
+        {
+          message_id: messageId,
+          turn_index: turnIndex,
+          role,
+          created_at: createdAt,
+          content,
+          model: null,
+          is_match: true,
+        },
+      ],
+  };
+}
+
+test("heuristic memorySelector scores relevance, deduplicates overlapping turns, excludes already-surfaced IDs, and builds lightweight summaries", () => {
+  const candidates = [
+    makeHit({
+      source: "alma",
+      sessionId: "s-mem",
+      sessionTitle: "alma-memory 冷层 Obelisk 集成",
+      messageId: "m1",
+      turnIndex: 1,
+      createdAt: "2026-12-10T10:00:00Z",
+      content: "决定在 alma-memory 冷层检索接入 Obelisk 数据库（cold.obeliskDbPath），并增加轻量相关性筛选摘要。",
+      rank: -5.2,
+    }),
+    // Adjacent overlapping turn in the same session -> should be deduplicated against m1.
+    makeHit({
+      source: "alma",
+      sessionId: "s-mem",
+      sessionTitle: "alma-memory 冷层 Obelisk 集成",
+      messageId: "m2",
+      turnIndex: 2,
+      createdAt: "2026-12-10T10:01:00Z",
+      content: "好的，我来整理一下 cold.obeliskDbPath 的配置细节。",
+      rank: -2.1,
+    }),
+    // Distinct complementary session from external Obelisk.
+    makeHit({
+      source: "obelisk:claude",
+      sessionId: "claude-s9",
+      sessionTitle: "Claude Code memorySelector 调研",
+      messageId: "cm9",
+      turnIndex: 4,
+      createdAt: "2026-12-09T09:00:00Z",
+      content: "Claude Code 的 memorySelector 会先读取轻量清单，最多选出 5 条高相关记忆并跳过已展示条目。",
+      rank: -4.1,
+    }),
+    // Already-surfaced turn -> should be excluded.
+    makeHit({
+      source: "alma",
+      sessionId: "s-old",
+      sessionTitle: "已展示记忆",
+      messageId: "already-seen",
+      turnIndex: 0,
+      createdAt: "2026-12-10T08:00:00Z",
+      content: "Obelisk 与 memorySelector 的早期草稿讨论。",
+      rank: -4.8,
+    }),
+    // Unrelated noise -> should be filtered out below minScore.
+    makeHit({
+      source: "alma",
+      sessionId: "s-noise",
+      sessionTitle: "周末做饭",
+      messageId: "m-noise",
+      turnIndex: 0,
+      createdAt: "2026-12-10T12:00:00Z",
+      content: "今天晚上做番茄炒蛋和排骨汤。",
+      rank: null,
+    }),
+  ];
+
+  const res = selectColdHitsHeuristic(candidates, {
+    query: "Obelisk memorySelector 相关性筛选",
+    maxSelected: 5,
+    minScore: 0.15,
+    excludeMessageIds: ["already-seen"],
+    now: new Date("2026-12-11T00:00:00Z"),
+  });
+
+  assert.equal(res.selector.enabled, true);
+  assert.equal(res.selector.mode, "heuristic");
+  assert.equal(res.selector.excluded_count, 1);
+  assert.equal(res.total_candidates, 4);
+  assert.equal(res.count, 2);
+  assert.deepEqual(
+    res.hits.map((h) => h.match.message_id),
+    ["m1", "cm9"],
+  );
+  assert.ok(res.hits[0].selection.score >= 0.4);
+  assert.match(res.hits[0].selection.reason, /命中关键词/);
+  assert.match(res.summary, /从 4 条冷层候选中筛选出 2 条高相关记录/);
+  assert.match(res.summary, /obelisk:claude/);
+  // Verbatim context is preserved by default.
+  assert.equal(res.hits[0].context.length, 1);
+
+  // Progressive disclosure (`summaryOnly: true`) omits bulky context arrays.
+  const summaryOnlyRes = selectColdHitsHeuristic(candidates, {
+    query: "Obelisk memorySelector 相关性筛选",
+    excludeMessageIds: ["already-seen"],
+    summaryOnly: true,
+    now: new Date("2026-12-11T00:00:00Z"),
+  });
+  assert.equal(summaryOnlyRes.count, 2);
+  assert.equal(summaryOnlyRes.hits[0].context, undefined);
+  assert.ok(summaryOnlyRes.hits[0].selection.summary.length > 0);
+});
+
+test("LLM memorySelector side-query sends compact manifest, rejects hallucinated IDs, supports empty selection, and falls back to heuristic in auto mode", async () => {
+  const longBody = `前导铺垫。${"无关冗长日志。".repeat(80)} 关键结论：Obelisk 采用只读 SQLite 联合检索，避免污染源库。`;
+  const hit1 = makeHit({
+    source: "obelisk:claude",
+    sessionId: "cs1",
+    sessionTitle: "Obelisk 只读设计",
+    messageId: "c1",
+    turnIndex: 3,
+    content: longBody,
+  });
+  const hit2 = makeHit({
+    source: "alma",
+    sessionId: "as1",
+    sessionTitle: "杂谈",
+    messageId: "a1",
+    turnIndex: 0,
+    content: "顺便提到了 Obelisk 这个词，但没有技术细节。",
+  });
+  const id1 = buildCandidateId(hit1);
+
+  let modeCase = "select_with_hallucination";
+  let requestCount = 0;
+  let capturedPrompt = "";
+
+  const server = http.createServer((req, res) => {
+    requestCount += 1;
+    let raw = "";
+    req.on("data", (c) => {
+      raw += c;
+    });
+    req.on("end", () => {
+      const payload = JSON.parse(raw);
+      capturedPrompt = payload.messages[1].content;
+
+      if (modeCase === "select_with_hallucination") {
+        if (requestCount === 1) {
+          // Simulate provider rejecting response_format once.
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unsupported response_format" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    selected: [
+                      {
+                        id: id1,
+                        relevance: 0.95,
+                        reason: "明确说明了 Obelisk 只读联合检索架构",
+                        summary: "Obelisk 接入采用只读 SQLite 联合查询以防止污染源库。",
+                      },
+                      {
+                        id: "hallucinated|fake|id",
+                        relevance: 0.99,
+                        reason: "编造条目应被过滤",
+                        summary: "不应出现",
+                      },
+                    ],
+                    overview: "筛选出 1 条直接相关的 Obelisk 只读集成记录，过滤掉 1 条低相关提及。",
+                  }),
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (modeCase === "empty_selection") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    selected: [],
+                    overview: "候选记录均与当前查询无实质相关性。",
+                  }),
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      // Simulate server error for fallback test.
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "upstream unavailable" }));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const apiUrl = `http://127.0.0.1:${server.address().port}/v1/chat/completions`;
+
+    // 1. Manifest stays compact (does not send the full 500+ char raw message to selector LLM).
+    const { manifest } = buildCandidateManifest([hit1], { query: "Obelisk", snippetChars: 160 });
+    assert.ok(manifest[0].snippet.length <= 165);
+    assert.match(manifest[0].snippet, /Obelisk/);
+
+    // 2. LLM mode with response_format fallback + hallucinated ID stripping.
+    const llmRes = await selectRelevantColdHits([hit1, hit2], {
+      query: "Obelisk 只读架构",
+      contextHint: "确认 alma-memory 如何安全读取 external obelisk.sqlite",
+      mode: "llm",
+      maxSelected: 5,
+      snippetChars: 160,
+      apiUrl,
+      model: "group/all-fast-pool",
+      timeout: 10,
+    });
+    assert.equal(requestCount, 2);
+    assert.ok(capturedPrompt.length < longBody.length + 500);
+    assert.equal(llmRes.selector.mode, "llm");
+    assert.equal(llmRes.selector.fallback, false);
+    assert.equal(llmRes.count, 1);
+    assert.equal(llmRes.hits[0].match.message_id, "c1");
+    assert.equal(llmRes.hits[0].match.content, longBody); // Verbatim full content preserved!
+    assert.equal(llmRes.hits[0].selection.score, 0.95);
+    assert.match(llmRes.summary, /筛选出 1 条直接相关/);
+
+    // 3. Empty selection is honored cleanly (Claude Code "return empty if none relevant").
+    modeCase = "empty_selection";
+    const emptyRes = await selectRelevantColdHits([hit1, hit2], {
+      query: "量子计算",
+      mode: "llm",
+      apiUrl,
+    });
+    assert.equal(emptyRes.count, 0);
+    assert.equal(emptyRes.hits.length, 0);
+    assert.match(emptyRes.summary, /无实质相关性/);
+
+    // 4. `auto` mode degrades gracefully to heuristic when LLM returns 503.
+    modeCase = "server_error";
+    const autoFallback = await selectRelevantColdHits([hit1, hit2], {
+      query: "Obelisk 只读",
+      mode: "auto",
+      apiUrl,
+    });
+    assert.equal(autoFallback.selector.mode, "heuristic");
+    assert.equal(autoFallback.selector.fallback, true);
+    assert.match(autoFallback.selector.fallback_reason, /503/);
+    assert.ok(autoFallback.count >= 1);
+    assert.equal(autoFallback.hits[0].match.message_id, "c1");
+
+    // Direct API helper sanity check on strict error.
+    await assert.rejects(
+      () => callColdMemorySelectorApi(manifest, { query: "Obelisk", apiUrl }),
+      /HTTP 503/,
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("searchColdWithSelector end-to-end federates local archive + external Obelisk DB and applies relevance selection", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "alma-mem-selector-e2e-"));
+  try {
+    const almaDir = path.join(tmp, "alma");
+    const stateDir = path.join(tmp, "state");
+    const obeliskDbPath = path.join(tmp, "obelisk.sqlite");
+    fs.mkdirSync(almaDir, { recursive: true });
+
+    const cfg = resolveConfig({
+      ignoreConfigFile: true,
+      almaDir,
+      stateDir,
+      cold: {
+        obeliskDbPath,
+        selector: { mode: "heuristic", maxSelected: 3, maxCandidates: 10 },
+      },
+    });
+
+    withColdDb(cfg.archiveDbPath, (db) => {
+      ingestIntoColdArchive(db, {
+        sessions: [
+          {
+            id: "alma-1",
+            source: "alma",
+            title: "NixOS Flake 架构",
+            created_at: "2026-12-10T01:00:00Z",
+            updated_at: "2026-12-10T01:05:00Z",
+          },
+        ],
+        messages: [
+          {
+            id: "am1",
+            session_id: "alma-1",
+            role: "user",
+            content: "alma-memory 在 NixOS flake check 中会自动跑单测和 home-manager-eval。",
+            created_at: "2026-12-10T01:00:00Z",
+          },
+        ],
+      });
+    });
+
+    const odb = new DatabaseSync(obeliskDbPath);
+    odb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, started_at TEXT, ended_at TEXT);
+      CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT);
+      CREATE VIRTUAL TABLE messages_fts USING fts5(text, tokenize='unicode61');
+    `);
+    odb
+      .prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)")
+      .run("claude-ob1", "claude", "Obelisk Flake Verification", "2026-12-09T10:00:00Z", "2026-12-09T10:05:00Z");
+    odb
+      .prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?)")
+      .run("cu1", "claude-ob1", "assistant", "Verified NixOS flake check with obeliskDbPath configured.", "2026-12-09T10:01:00Z");
+    odb.exec("INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages;");
+    odb.close();
+
+    const api = createObeliskQueryApi(cfg.archiveDbPath, { obeliskDbPath: cfg.cold.obeliskDbPath });
+    const result = await searchColdWithSelector(api, "NixOS flake", cfg);
+
+    assert.equal(result.count, 2);
+    assert.equal(result.selector.enabled, true);
+    assert.equal(result.selector.sources.alma, 1);
+    assert.equal(result.selector.sources["obelisk:claude"], 1);
+    assert.match(result.summary, /alma:1/);
+    assert.match(result.summary, /obelisk:claude:1/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

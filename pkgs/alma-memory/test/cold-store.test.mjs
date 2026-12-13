@@ -276,32 +276,182 @@ test("Obelisk query API supports overview/sessions/search/messages/memories/read
 
     const api = createObeliskQueryApi(archiveDbPath, { obeliskDbPath });
 
-    const overview = api.overview({ includeObelisk: true });
+    // Auto-federates by default when obeliskDbPath is configured (no explicit includeObelisk needed).
+    const overview = api.overview();
     assert.equal(overview.sessionCount, 1);
     assert.equal(overview.messageCount, 1);
     assert.equal(overview.hotMemoryCount, 1);
+    assert.equal(overview.externalObelisk.available, true);
     assert.equal(overview.externalObelisk.sessionCount, 1);
     assert.equal(overview.externalObelisk.messageCount, 2);
 
-    const fedSessions = api.sessions({ includeObelisk: true });
+    const localOnlyOverview = api.overview({ includeObelisk: false });
+    assert.equal(localOnlyOverview.externalObelisk, null);
+
+    const fedSessions = api.sessions();
     assert.equal(fedSessions.length, 2);
     assert.ok(fedSessions.some((s) => s.source === "obelisk:claude"));
 
-    const fedHits = api.search("NixOS", { includeObelisk: true, before: 0, after: 1 });
+    const fedHits = api.search("NixOS", { before: 0, after: 1 });
     assert.equal(fedHits.length, 2);
     const extHit = fedHits.find((h) => h.source === "obelisk:claude");
     assert.ok(extHit);
     assert.equal(extHit.context.length, 2);
     assert.match(extHit.context[1].content, /Fixed the overlay/);
 
+    // Explicit opt-out restricts to local archive only.
+    const localHits = api.search("NixOS", { includeObelisk: false });
+    assert.equal(localHits.length, 1);
+    assert.equal(localHits[0].source, "alma");
+
+    // Source routing: `obelisk:claude` targets only external Obelisk Claude sessions.
+    const obOnlyHits = api.search("NixOS", { source: "obelisk:claude" });
+    assert.equal(obOnlyHits.length, 1);
+    assert.equal(obOnlyHits[0].source, "obelisk:claude");
+
+    // Verbatim session context lookup falls back seamlessly to external Obelisk DB.
+    const extCtx = api.messages("claude-s1", { messageId: "cm1", before: 0, after: 1 });
+    assert.ok(extCtx);
+    assert.equal(extCtx.session.source, "obelisk:claude");
+    assert.equal(extCtx.messages.length, 2);
+    assert.equal(extCtx.messages[0].is_match, true);
+    assert.match(extCtx.messages[1].content, /Fixed the overlay/);
+
     const mems = api.memories({ tier: "hot", query: "NixOS" });
     assert.equal(mems.length, 1);
     assert.equal(mems[0].key, "host-os");
 
-    // Read-only SQL works for SELECT and strictly rejects writes.
+    // Read-only SQL works for SELECT on both local and external Obelisk DB and rejects writes.
     const rows = api.sql("SELECT id, role FROM messages WHERE session_id = ?", ["alma-s1"]);
     assert.equal(rows.length, 1);
+    const extRows = api.sql("SELECT id FROM messages WHERE session_id = ?", ["claude-s1"], {
+      target: "obelisk",
+    });
+    assert.equal(extRows.length, 2);
     assert.throws(() => api.sql("DELETE FROM messages"), /read-only SQL query failed/i);
+    assert.throws(
+      () => api.sql("DELETE FROM messages", [], { target: "obelisk" }),
+      /read-only SQL query failed/i,
+    );
+  });
+});
+
+test("Obelisk federation supports tommy0103/obelisk schema (cwd/text/uuid/is_meta/memories), fair merging, and corrupt-DB fallback", () => {
+  withTempDir((tmp) => {
+    const archiveDbPath = path.join(tmp, "archive.sqlite");
+    const obeliskDbPath = path.join(tmp, "obelisk-real.sqlite");
+
+    // Seed local archive with 3 hits for "NixOS" so naive `[...local, ...ext].slice(0, 2)` would drop Obelisk.
+    withColdDb(archiveDbPath, (db) => {
+      ingestIntoColdArchive(db, {
+        sessions: [
+          {
+            id: "local-s1",
+            source: "alma",
+            title: "本地 NixOS 会话",
+            created_at: "2026-12-08T01:00:00Z",
+            updated_at: "2026-12-08T01:05:00Z",
+          },
+        ],
+        messages: [
+          { id: "lm1", session_id: "local-s1", role: "user", content: "NixOS 第一条记录", created_at: "2026-12-08T01:00:00Z" },
+          { id: "lm2", session_id: "local-s1", role: "assistant", content: "NixOS 第二条记录", created_at: "2026-12-08T01:01:00Z" },
+          { id: "lm3", session_id: "local-s1", role: "user", content: "NixOS 第三条记录", created_at: "2026-12-08T01:02:00Z" },
+        ],
+      });
+    });
+
+    // Create a tommy0103/obelisk-style DB using cwd, started_at/ended_at, visibility, uuid, text, is_meta, and memories.
+    const odb = new DatabaseSync(obeliskDbPath);
+    odb.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        source TEXT,
+        title TEXT,
+        cwd TEXT,
+        git_branch TEXT,
+        started_at TEXT,
+        ended_at TEXT,
+        visibility TEXT DEFAULT 'visible'
+      );
+      CREATE TABLE messages (
+        uuid TEXT PRIMARY KEY,
+        session_id TEXT,
+        parent_uuid TEXT,
+        role TEXT,
+        text TEXT,
+        model TEXT,
+        timestamp TEXT,
+        is_meta INTEGER DEFAULT 0
+      );
+      CREATE VIRTUAL TABLE messages_fts USING fts5(text, tokenize='unicode61');
+      CREATE TABLE memories (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        project TEXT,
+        title TEXT,
+        type TEXT,
+        content TEXT,
+        created_at TEXT,
+        deleted_at TEXT
+      );
+    `);
+    odb
+      .prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run("codex-s1", "codex", "Codex NixOS Build", "/home/user/alma.nix", "main", "2026-12-10T05:00:00Z", "2026-12-10T05:10:00Z", "visible");
+    odb
+      .prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run("codex-hidden", "codex", "Hidden NixOS Session", "/tmp", "main", "2026-12-10T06:00:00Z", "2026-12-10T06:05:00Z", "hidden");
+    odb
+      .prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run("u1", "codex-s1", null, "user", "Run NixOS flake check on alma.nix", "gpt-5", "2026-12-10T05:00:00Z", 0);
+    odb
+      .prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run("u-meta", "codex-s1", "u1", "system", "NixOS internal meta prompt", null, "2026-12-10T05:01:00Z", 1);
+    odb
+      .prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run("u-hidden", "codex-hidden", null, "user", "NixOS hidden session turn", null, "2026-12-10T06:00:00Z", 0);
+    odb.exec("INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages;");
+
+    odb
+      .prepare("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run("om1", "codex-s1", "alma.nix", "flake-check", "project", "始终通过 nix flake check 验证 NixOS 模块。", "2026-12-10T05:05:00Z", null);
+    odb
+      .prepare("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run("om2", "codex-s1", "alma.nix", "deleted-mem", "project", "已删除的 NixOS 旧记忆。", "2026-12-01T00:00:00Z", "2026-12-09T00:00:00Z");
+    odb.close();
+
+    const api = createObeliskQueryApi(archiveDbPath, { obeliskDbPath });
+
+    // Fair federated merging: limit=2 includes top hit from BOTH local and external Obelisk!
+    const merged = api.search("NixOS", { limit: 2, before: 0, after: 0 });
+    assert.equal(merged.length, 2);
+    assert.ok(merged.some((h) => h.source === "alma"));
+    assert.ok(merged.some((h) => h.source === "obelisk:codex"));
+    const codexHit = merged.find((h) => h.source === "obelisk:codex");
+    assert.equal(codexHit.project, "/home/user/alma.nix");
+    assert.equal(codexHit.git_branch, "main");
+    assert.equal(codexHit.match.model, "gpt-5");
+
+    // is_meta=1 and visibility='hidden' rows are excluded.
+    const codexAll = api.search("NixOS", { source: "obelisk:codex", limit: 10 });
+    assert.equal(codexAll.length, 1);
+    assert.equal(codexAll[0].match.message_id, "u1");
+
+    // External Obelisk memories are federated and soft-deleted rows are filtered out.
+    const allMems = api.memories({ query: "NixOS" });
+    assert.equal(allMems.length, 1);
+    assert.equal(allMems[0].tier, "obelisk");
+    assert.equal(allMems[0].key, "flake-check");
+
+    // Corrupt external Obelisk DB degrades gracefully without breaking local search.
+    const corruptPath = path.join(tmp, "corrupt.sqlite");
+    fs.writeFileSync(corruptPath, "not-a-sqlite-file", "utf8");
+    const corruptApi = createObeliskQueryApi(archiveDbPath, { obeliskDbPath: corruptPath });
+    const corruptOverview = corruptApi.overview();
+    assert.equal(corruptOverview.externalObelisk.available, false);
+    const stillWorks = corruptApi.search("NixOS", { limit: 2 });
+    assert.equal(stillWorks.length, 2);
   });
 });
 

@@ -12,6 +12,7 @@ import { createObeliskQueryApi } from "./cold-store.mjs";
 import { MemoryError } from "./errors.mjs";
 import { getMemoryHistory } from "./git-store.mjs";
 import { CORE_BLOCKS, loadHotState, renderHotBlockMarkdown } from "./hot-store.mjs";
+import { searchColdWithSelector } from "./selector.mjs";
 import { retireHotEntry, rollbackHotMemory, upsertHotEntry } from "./service.mjs";
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
@@ -91,22 +92,61 @@ export const MCP_TOOLS = [
   {
     name: "memory_search",
     description:
-      "Search the cold lossless SQLite FTS5 conversation archive by keyword and/or time range, returning verbatim surrounding turns (no paraphrasing).",
+      "Search the cold lossless SQLite FTS5 conversation archive (and configured external Obelisk DB) by keyword and/or time range, applying Claude Code memorySelector-style lightweight relevance filtering & summary while preserving verbatim surrounding turns.",
     inputSchema: {
       type: "object",
       properties: {
         query: { type: "string", description: "Keywords or phrase (supports Chinese & English)." },
+        context: {
+          type: "string",
+          description: "Optional current task or user prompt context used by the relevance selector.",
+        },
         since: { type: "string", description: "Start date/timestamp (YYYY-MM-DD or ISO-8601)." },
         until: { type: "string", description: "End date/timestamp (YYYY-MM-DD or ISO-8601)." },
         session_id: { type: "string" },
         role: { type: "string", enum: ["user", "assistant"] },
-        source: { type: "string" },
+        source: {
+          type: "string",
+          description: "Optional source filter (e.g. 'alma', 'obelisk', 'obelisk:claude').",
+        },
         before: { type: "integer", minimum: 0, description: "Turns before match to include." },
         after: { type: "integer", minimum: 0, description: "Turns after match to include." },
         limit: { type: "integer", minimum: 1, maximum: 100 },
         include_obelisk: {
           type: "boolean",
-          description: "Also query configured external Obelisk SQLite DB read-only.",
+          description:
+            "Also query configured external Obelisk SQLite DB read-only (defaults to true when cold.obeliskDbPath is configured).",
+        },
+        select: {
+          type: "boolean",
+          description: "Enable or disable lightweight relevance filtering and summary.",
+        },
+        selector_mode: {
+          type: "string",
+          enum: ["auto", "heuristic", "llm", "off"],
+          description: "Relevance selector mode override.",
+        },
+        max_selected: {
+          type: "integer",
+          minimum: 1,
+          maximum: 50,
+          description: "Maximum relevant hits kept by the selector (default 5).",
+        },
+        max_candidates: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Maximum cold candidates fetched before relevance selection.",
+        },
+        exclude_message_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Already-surfaced message IDs (or candidate IDs) to exclude from selection.",
+        },
+        summary_only: {
+          type: "boolean",
+          description:
+            "Progressive disclosure mode: return lightweight relevance summaries & match metadata without full surrounding context turns.",
         },
         raw_fts: { type: "boolean", description: "Treat query as raw SQLite FTS5 syntax." },
       },
@@ -116,7 +156,7 @@ export const MCP_TOOLS = [
   {
     name: "memory_context",
     description:
-      "Retrieve verbatim surrounding turns from a specific session around a message_id or turn_index.",
+      "Retrieve verbatim surrounding turns from a specific session (local archive or external Obelisk DB) around a message_id or turn_index.",
     inputSchema: {
       type: "object",
       required: ["session_id"],
@@ -124,10 +164,16 @@ export const MCP_TOOLS = [
         session_id: { type: "string" },
         message_id: { type: "string" },
         turn_index: { type: "integer", minimum: 0 },
+        source: { type: "string" },
         before: { type: "integer", minimum: 0 },
         after: { type: "integer", minimum: 0 },
         limit: { type: "integer", minimum: 1, maximum: 200 },
         offset: { type: "integer", minimum: 0 },
+        include_obelisk: {
+          type: "boolean",
+          description:
+            "Fall back to external Obelisk SQLite DB when session is not in local archive (defaults to true when configured).",
+        },
       },
       additionalProperties: false,
     },
@@ -159,7 +205,7 @@ export const MCP_TOOLS = [
   {
     name: "obelisk_query",
     description:
-      "Obelisk-compatible query interface over the cold archive (overview / sessions / search / messages / memories / read-only sql).",
+      "Obelisk-compatible query interface over the cold archive and external Obelisk DB (overview / sessions / search / messages / memories / read-only sql).",
     inputSchema: {
       type: "object",
       required: ["action"],
@@ -169,6 +215,7 @@ export const MCP_TOOLS = [
           enum: ["overview", "sessions", "search", "messages", "memories", "sql"],
         },
         query: { type: "string" },
+        context: { type: "string" },
         session_id: { type: "string" },
         message_id: { type: "string" },
         turn_index: { type: "integer", minimum: 0 },
@@ -177,14 +224,26 @@ export const MCP_TOOLS = [
         role: { type: "string" },
         source: { type: "string" },
         block: { type: "string", enum: CORE_BLOCKS },
-        tier: { type: "string", enum: ["hot", "archive"] },
+        tier: { type: "string", enum: ["hot", "archive", "obelisk"] },
         before: { type: "integer", minimum: 0 },
         after: { type: "integer", minimum: 0 },
         limit: { type: "integer", minimum: 1, maximum: 200 },
         offset: { type: "integer", minimum: 0 },
         sql: { type: "string", description: "Read-only SQL statement (for action='sql')." },
         params: { type: "array", description: "Positional SQL parameters." },
+        target: {
+          type: "string",
+          enum: ["local", "obelisk"],
+          description: "Target DB for action='sql' (default: 'local').",
+        },
         include_obelisk: { type: "boolean" },
+        select: { type: "boolean" },
+        selector_mode: { type: "string", enum: ["auto", "heuristic", "llm", "off"] },
+        max_selected: { type: "integer", minimum: 1, maximum: 50 },
+        max_candidates: { type: "integer", minimum: 1, maximum: 100 },
+        exclude_message_ids: { type: "array", items: { type: "string" } },
+        summary_only: { type: "boolean" },
+        raw_fts: { type: "boolean" },
       },
       additionalProperties: false,
     },
@@ -219,11 +278,13 @@ function toolResult(data) {
   };
 }
 
-function dispatchToolCall(name, args, { cfg, now }) {
+async function dispatchToolCall(name, args, { cfg, now, callSelectorApi, fetchImpl }) {
   const safeArgs = args && typeof args === "object" ? args : {};
   const obelisk = createObeliskQueryApi(cfg.archiveDbPath, {
     obeliskDbPath: cfg.cold.obeliskDbPath,
   });
+  const includeObelisk =
+    safeArgs.include_obelisk === undefined ? undefined : Boolean(safeArgs.include_obelisk);
 
   switch (name) {
     case "memory_read_blocks": {
@@ -282,7 +343,8 @@ function dispatchToolCall(name, args, { cfg, now }) {
     }
 
     case "memory_search": {
-      const hits = obelisk.search(safeArgs.query ?? "", {
+      const result = await searchColdWithSelector(obelisk, safeArgs.query ?? "", cfg, {
+        contextHint: safeArgs.context ?? "",
         since: safeArgs.since,
         until: safeArgs.until,
         sessionId: safeArgs.session_id,
@@ -290,21 +352,32 @@ function dispatchToolCall(name, args, { cfg, now }) {
         source: safeArgs.source,
         before: safeArgs.before ?? cfg.cold.contextBefore,
         after: safeArgs.after ?? cfg.cold.contextAfter,
-        limit: safeArgs.limit ?? 10,
-        includeObelisk: Boolean(safeArgs.include_obelisk),
+        limit: safeArgs.limit,
+        includeObelisk,
+        select: safeArgs.select,
+        selectorMode: safeArgs.selector_mode,
+        maxSelected: safeArgs.max_selected,
+        maxCandidates: safeArgs.max_candidates,
+        excludeMessageIds: safeArgs.exclude_message_ids,
+        summaryOnly: Boolean(safeArgs.summary_only),
         rawFts: Boolean(safeArgs.raw_fts),
+        callSelectorApi,
+        fetchImpl,
+        now: now(),
       });
-      return toolResult({ count: hits.length, hits });
+      return toolResult(result);
     }
 
     case "memory_context": {
       const ctx = obelisk.messages(safeArgs.session_id, {
         messageId: safeArgs.message_id,
         turnIndex: safeArgs.turn_index,
+        source: safeArgs.source,
         before: safeArgs.before ?? cfg.cold.contextBefore,
         after: safeArgs.after ?? cfg.cold.contextAfter,
         limit: safeArgs.limit ?? 20,
         offset: safeArgs.offset ?? 0,
+        includeObelisk,
       });
       return toolResult(ctx ?? { found: false, session_id: safeArgs.session_id });
     }
@@ -327,9 +400,7 @@ function dispatchToolCall(name, args, { cfg, now }) {
     case "obelisk_query": {
       const action = safeArgs.action;
       if (action === "overview") {
-        return toolResult(
-          obelisk.overview({ includeObelisk: Boolean(safeArgs.include_obelisk) }),
-        );
+        return toolResult(obelisk.overview({ includeObelisk }));
       }
       if (action === "sessions") {
         const sessions = obelisk.sessions({
@@ -339,12 +410,13 @@ function dispatchToolCall(name, args, { cfg, now }) {
           query: safeArgs.query,
           limit: safeArgs.limit ?? 20,
           offset: safeArgs.offset ?? 0,
-          includeObelisk: Boolean(safeArgs.include_obelisk),
+          includeObelisk,
         });
         return toolResult({ count: sessions.length, sessions });
       }
       if (action === "search") {
-        const hits = obelisk.search(safeArgs.query ?? "", {
+        const result = await searchColdWithSelector(obelisk, safeArgs.query ?? "", cfg, {
+          contextHint: safeArgs.context ?? "",
           since: safeArgs.since,
           until: safeArgs.until,
           sessionId: safeArgs.session_id,
@@ -352,19 +424,31 @@ function dispatchToolCall(name, args, { cfg, now }) {
           source: safeArgs.source,
           before: safeArgs.before ?? cfg.cold.contextBefore,
           after: safeArgs.after ?? cfg.cold.contextAfter,
-          limit: safeArgs.limit ?? 10,
-          includeObelisk: Boolean(safeArgs.include_obelisk),
+          limit: safeArgs.limit,
+          includeObelisk,
+          select: safeArgs.select,
+          selectorMode: safeArgs.selector_mode,
+          maxSelected: safeArgs.max_selected,
+          maxCandidates: safeArgs.max_candidates,
+          excludeMessageIds: safeArgs.exclude_message_ids,
+          summaryOnly: Boolean(safeArgs.summary_only),
+          rawFts: Boolean(safeArgs.raw_fts),
+          callSelectorApi,
+          fetchImpl,
+          now: now(),
         });
-        return toolResult({ count: hits.length, hits });
+        return toolResult(result);
       }
       if (action === "messages") {
         const res = obelisk.messages(safeArgs.session_id, {
           messageId: safeArgs.message_id,
           turnIndex: safeArgs.turn_index,
+          source: safeArgs.source,
           before: safeArgs.before ?? cfg.cold.contextBefore,
           after: safeArgs.after ?? cfg.cold.contextAfter,
           limit: safeArgs.limit ?? 20,
           offset: safeArgs.offset ?? 0,
+          includeObelisk,
         });
         return toolResult(res ?? { found: false });
       }
@@ -374,11 +458,14 @@ function dispatchToolCall(name, args, { cfg, now }) {
           block: safeArgs.block,
           query: safeArgs.query,
           limit: safeArgs.limit ?? 50,
+          includeObelisk,
         });
         return toolResult({ count: memories.length, memories });
       }
       if (action === "sql") {
-        const rows = obelisk.sql(safeArgs.sql, safeArgs.params ?? []);
+        const rows = obelisk.sql(safeArgs.sql, safeArgs.params ?? [], {
+          target: safeArgs.target ?? "local",
+        });
         return toolResult({ count: rows.length, rows });
       }
       throw new MemoryError(`unknown obelisk_query action: ${JSON.stringify(action)}`);
@@ -416,7 +503,10 @@ function readResource(uri, cfg) {
  * Handle a single parsed JSON-RPC 2.0 request/notification object.
  * Returns a JSON-RPC response object, or `null` for notifications.
  */
-export function handleMcpMessage(msg, { cfg, now = () => new Date() }) {
+export async function handleMcpMessage(
+  msg,
+  { cfg, now = () => new Date(), callSelectorApi, fetchImpl },
+) {
   if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
     return {
       jsonrpc: "2.0",
@@ -456,7 +546,9 @@ export function handleMcpMessage(msg, { cfg, now = () => new Date() }) {
         const toolName = msg.params?.name;
         const toolArgs = msg.params?.arguments ?? {};
         try {
-          return ok(dispatchToolCall(toolName, toolArgs, { cfg, now }));
+          return ok(
+            await dispatchToolCall(toolName, toolArgs, { cfg, now, callSelectorApi, fetchImpl }),
+          );
         } catch (err) {
           return ok({
             content: [{ type: "text", text: `Error: ${err?.message || String(err)}` }],
@@ -489,29 +581,37 @@ export function startMcpServer({
   input = process.stdin,
   output = process.stdout,
   now = () => new Date(),
+  callSelectorApi,
+  fetchImpl,
 }) {
   return new Promise((resolve) => {
     const rl = readline.createInterface({ input, crlfDelay: Infinity });
+    let queue = Promise.resolve();
+
     rl.on("line", (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
-      let parsed;
-      try {
-        parsed = JSON.parse(trimmed);
-      } catch (err) {
-        const parseErr = {
-          jsonrpc: "2.0",
-          id: null,
-          error: { code: -32700, message: `Parse error: ${err.message}` },
-        };
-        output.write(`${JSON.stringify(parseErr)}\n`);
-        return;
-      }
-      const response = handleMcpMessage(parsed, { cfg, now });
-      if (response !== null) {
-        output.write(`${JSON.stringify(response)}\n`);
-      }
+      queue = queue.then(async () => {
+        let parsed;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch (err) {
+          const parseErr = {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32700, message: `Parse error: ${err.message}` },
+          };
+          output.write(`${JSON.stringify(parseErr)}\n`);
+          return;
+        }
+        const response = await handleMcpMessage(parsed, { cfg, now, callSelectorApi, fetchImpl });
+        if (response !== null) {
+          output.write(`${JSON.stringify(response)}\n`);
+        }
+      });
     });
-    rl.on("close", () => resolve(0));
+    rl.on("close", () => {
+      queue.finally(() => resolve(0));
+    });
   });
 }

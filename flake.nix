@@ -185,6 +185,8 @@
               hmEval.config.systemd.user.timers.alma-backup.Timer.Persistent
                 or (!pkgs.stdenv.hostPlatform.isLinux);
             assert lib.hasInfix "obelisk.sqlite" hmEval.config.xdg.configFile."alma-memory/config.json".text;
+            assert lib.hasInfix ''"selector"'' hmEval.config.xdg.configFile."alma-memory/config.json".text;
+            assert lib.hasInfix ''"maxSelected":5'' hmEval.config.xdg.configFile."alma-memory/config.json".text;
             assert lib.hasInfix "alma-memory-mcp"
               hmEval.config.xdg.configFile."alma-memory/mcp-server.json".text;
             assert

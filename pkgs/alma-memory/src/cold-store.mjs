@@ -741,19 +741,42 @@ function inspectExternalObeliskSchema(db) {
   const ftsCols = tables.has("messages_fts")
     ? new Set(db.prepare("PRAGMA table_info(messages_fts)").all().map((r) => r.name))
     : new Set();
+  const memCols = tables.has("memories")
+    ? new Set(db.prepare("PRAGMA table_info(memories)").all().map((r) => r.name))
+    : new Set();
+  const memFtsCols = tables.has("memories_fts")
+    ? new Set(db.prepare("PRAGMA table_info(memories_fts)").all().map((r) => r.name))
+    : new Set();
 
   return {
     tables,
     sessionCols,
     msgCols,
     ftsCols,
+    memCols,
+    memFtsCols,
     msgIdCol: msgCols.has("id") ? "id" : msgCols.has("uuid") ? "uuid" : "rowid",
     msgSessionCol: msgCols.has("session_id") ? "session_id" : "thread_id",
     msgTextCol: msgCols.has("content") ? "content" : msgCols.has("text") ? "text" : null,
     msgTsCol: msgCols.has("created_at") ? "created_at" : msgCols.has("timestamp") ? "timestamp" : null,
     msgRoleCol: msgCols.has("role") ? "role" : null,
+    msgModelCol: msgCols.has("model") ? "model" : null,
+    msgParentCol: msgCols.has("parent_uuid")
+      ? "parent_uuid"
+      : msgCols.has("parent_id")
+        ? "parent_id"
+        : null,
+    msgTurnCol: msgCols.has("turn_index") ? "turn_index" : null,
+    msgIsMetaCol: msgCols.has("is_meta") ? "is_meta" : null,
     sessionTitleCol: sessionCols.has("title") ? "title" : null,
     sessionSourceCol: sessionCols.has("source") ? "source" : null,
+    sessionProjectCol: sessionCols.has("project")
+      ? "project"
+      : sessionCols.has("cwd")
+        ? "cwd"
+        : null,
+    sessionBranchCol: sessionCols.has("git_branch") ? "git_branch" : null,
+    sessionVisibilityCol: sessionCols.has("visibility") ? "visibility" : null,
     sessionCreatedCol: sessionCols.has("created_at")
       ? "created_at"
       : sessionCols.has("started_at")
@@ -763,6 +786,41 @@ function inspectExternalObeliskSchema(db) {
       ? "updated_at"
       : sessionCols.has("ended_at")
         ? "ended_at"
+        : null,
+    memIdCol: memCols.has("id") ? "id" : "rowid",
+    memKeyCol: memCols.has("key")
+      ? "key"
+      : memCols.has("title")
+        ? "title"
+        : memCols.has("name")
+          ? "name"
+          : null,
+    memBlockCol: memCols.has("block")
+      ? "block"
+      : memCols.has("type")
+        ? "type"
+        : memCols.has("category")
+          ? "category"
+          : null,
+    memContentCol: memCols.has("content")
+      ? "content"
+      : memCols.has("summary")
+        ? "summary"
+        : memCols.has("text")
+          ? "text"
+          : null,
+    memTsCol: memCols.has("observed_at")
+      ? "observed_at"
+      : memCols.has("updated_at")
+        ? "updated_at"
+        : memCols.has("created_at")
+          ? "created_at"
+          : null,
+    memDeletedCol: memCols.has("deleted_at") ? "deleted_at" : null,
+    memSourceCol: memCols.has("source")
+      ? "source"
+      : memCols.has("session_id")
+        ? "session_id"
         : null,
   };
 }
@@ -780,9 +838,142 @@ function toTimestampMsSafe(raw) {
   return null;
 }
 
+function normalizeSourceRouting(source) {
+  if (!source || !String(source).trim()) {
+    return { queryLocal: true, localSource: null, queryExternal: true, externalSource: null };
+  }
+  const s = String(source).trim();
+  if (s === "alma") {
+    return { queryLocal: true, localSource: "alma", queryExternal: false, externalSource: null };
+  }
+  if (s === "obelisk") {
+    return { queryLocal: false, localSource: null, queryExternal: true, externalSource: null };
+  }
+  if (s.startsWith("obelisk:")) {
+    return {
+      queryLocal: false,
+      localSource: null,
+      queryExternal: true,
+      externalSource: s.slice("obelisk:".length) || null,
+    };
+  }
+  return { queryLocal: true, localSource: s, queryExternal: true, externalSource: s };
+}
+
+function runExternalObeliskSafe(obeliskDbPath, fn, fallbackValue) {
+  if (!obeliskDbPath || !fs.existsSync(obeliskDbPath)) {
+    return fallbackValue;
+  }
+  try {
+    return withReadonlyDb(obeliskDbPath, fn);
+  } catch {
+    return fallbackValue;
+  }
+}
+
+export function getExternalObeliskOverview(obeliskDbPath) {
+  if (!obeliskDbPath) {
+    return null;
+  }
+  if (!fs.existsSync(obeliskDbPath)) {
+    return {
+      path: obeliskDbPath,
+      available: false,
+      reason: "file not found",
+    };
+  }
+  try {
+    return withReadonlyDb(obeliskDbPath, (odb) => {
+      const schema = inspectExternalObeliskSchema(odb);
+      if (!schema) {
+        return {
+          path: obeliskDbPath,
+          available: false,
+          reason: "missing sessions or messages tables",
+        };
+      }
+      const visClause = schema.sessionVisibilityCol
+        ? `WHERE COALESCE(${schema.sessionVisibilityCol}, 'visible') != 'hidden'`
+        : "";
+      const metaClause = schema.msgIsMetaCol ? `WHERE COALESCE(${schema.msgIsMetaCol}, 0) = 0` : "";
+
+      const sessionCount = Number(
+        odb.prepare(`SELECT COUNT(*) AS c FROM sessions ${visClause}`).get()?.c ?? 0,
+      );
+      const messageCount = Number(
+        odb.prepare(`SELECT COUNT(*) AS c FROM messages ${metaClause}`).get()?.c ?? 0,
+      );
+
+      let memoryCount = 0;
+      if (schema.tables.has("memories")) {
+        const memWhere = schema.memDeletedCol ? `WHERE ${schema.memDeletedCol} IS NULL` : "";
+        memoryCount = Number(
+          odb.prepare(`SELECT COUNT(*) AS c FROM memories ${memWhere}`).get()?.c ?? 0,
+        );
+      }
+
+      const sourceExpr = schema.sessionSourceCol
+        ? `COALESCE(s.${schema.sessionSourceCol}, 'obelisk')`
+        : "'obelisk'";
+      const sources = odb
+        .prepare(
+          `SELECT ${sourceExpr} AS source, COUNT(*) AS message_count
+           FROM messages m
+           LEFT JOIN sessions s ON s.id = m.${schema.msgSessionCol}
+           ${schema.msgIsMetaCol ? `WHERE COALESCE(m.${schema.msgIsMetaCol}, 0) = 0` : ""}
+           GROUP BY ${sourceExpr}
+           ORDER BY ${sourceExpr}`,
+        )
+        .all()
+        .map((r) => ({ source: `obelisk:${r.source}`, messageCount: Number(r.message_count) }));
+
+      let earliestMessageAt = null;
+      let latestMessageAt = null;
+      if (schema.msgTsCol) {
+        const bounds = odb
+          .prepare(
+            `SELECT MIN(${schema.msgTsCol}) AS earliest, MAX(${schema.msgTsCol}) AS latest
+             FROM messages ${metaClause}`,
+          )
+          .get();
+        earliestMessageAt = bounds?.earliest ? String(bounds.earliest) : null;
+        latestMessageAt = bounds?.latest ? String(bounds.latest) : null;
+      }
+
+      return {
+        path: obeliskDbPath,
+        available: true,
+        sessionCount,
+        messageCount,
+        memoryCount,
+        sources,
+        earliestMessageAt,
+        latestMessageAt,
+      };
+    });
+  } catch (err) {
+    return {
+      path: obeliskDbPath,
+      available: false,
+      reason: err?.message || "unreadable SQLite database",
+    };
+  }
+}
+
 export function searchExternalObeliskDb(
   obeliskDbPath,
-  { query = "", since = null, until = null, sessionId = null, role = null, before = 2, after = 2, limit = 10 } = {},
+  {
+    query = "",
+    since = null,
+    until = null,
+    sessionId = null,
+    role = null,
+    source = null,
+    before = 2,
+    after = 2,
+    limit = 10,
+    rawFts = false,
+  } = {},
 ) {
   if (!obeliskDbPath || !fs.existsSync(obeliskDbPath)) {
     return [];
@@ -793,50 +984,117 @@ export function searchExternalObeliskDb(
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 10));
   const safeBefore = Math.max(0, Number(before) || 0);
   const safeAfter = Math.max(0, Number(after) || 0);
+  const normalizedSource =
+    source && String(source).startsWith("obelisk:")
+      ? String(source).slice("obelisk:".length)
+      : source;
 
-  return withReadonlyDb(obeliskDbPath, (db) => {
-    const schema = inspectExternalObeliskSchema(db);
-    if (!schema || !schema.msgTextCol) {
-      return [];
-    }
+  return runExternalObeliskSafe(
+    obeliskDbPath,
+    (db) => {
+      const schema = inspectExternalObeliskSchema(db);
+      if (!schema || !schema.msgTextCol) {
+        return [];
+      }
 
-    const titleExpr = schema.sessionTitleCol ? `COALESCE(s.${schema.sessionTitleCol}, '')` : "''";
-    const sourceExpr = schema.sessionSourceCol
-      ? `COALESCE(s.${schema.sessionSourceCol}, 'obelisk')`
-      : "'obelisk'";
-    const roleExpr = schema.msgRoleCol ? `COALESCE(m.${schema.msgRoleCol}, 'unknown')` : "'unknown'";
-    const tsExpr = schema.msgTsCol ? `m.${schema.msgTsCol}` : "''";
+      const titleExpr = schema.sessionTitleCol ? `COALESCE(s.${schema.sessionTitleCol}, '')` : "''";
+      const sourceExpr = schema.sessionSourceCol
+        ? `COALESCE(s.${schema.sessionSourceCol}, 'obelisk')`
+        : "'obelisk'";
+      const projectExpr = schema.sessionProjectCol ? `s.${schema.sessionProjectCol}` : "NULL";
+      const branchExpr = schema.sessionBranchCol ? `s.${schema.sessionBranchCol}` : "NULL";
+      const roleExpr = schema.msgRoleCol ? `COALESCE(m.${schema.msgRoleCol}, 'unknown')` : "'unknown'";
+      const modelExpr = schema.msgModelCol ? `m.${schema.msgModelCol}` : "NULL";
+      const tsExpr = schema.msgTsCol ? `m.${schema.msgTsCol}` : "''";
 
-    const where = [];
-    const params = [];
-    if (sessionId) {
-      where.push(`m.${schema.msgSessionCol} = ?`);
-      params.push(sessionId);
-    }
-    if (role && schema.msgRoleCol) {
-      where.push(`m.${schema.msgRoleCol} = ?`);
-      params.push(role);
-    }
+      const where = [];
+      const params = [];
+      if (schema.msgIsMetaCol) {
+        where.push(`COALESCE(m.${schema.msgIsMetaCol}, 0) = 0`);
+      }
+      if (schema.sessionVisibilityCol) {
+        where.push(`COALESCE(s.${schema.sessionVisibilityCol}, 'visible') != 'hidden'`);
+      }
+      if (sessionId) {
+        where.push(`m.${schema.msgSessionCol} = ?`);
+        params.push(sessionId);
+      }
+      if (role && schema.msgRoleCol) {
+        where.push(`m.${schema.msgRoleCol} = ?`);
+        params.push(role);
+      }
+      if (normalizedSource && schema.sessionSourceCol) {
+        where.push(`s.${schema.sessionSourceCol} = ?`);
+        params.push(normalizedSource);
+      }
 
-    const trimmedQuery = (query || "").trim();
-    let candidateRows = [];
-    const canUseFts =
-      trimmedQuery &&
-      schema.tables.has("messages_fts") &&
-      (schema.ftsCols.has("content") || schema.ftsCols.has("text"));
+      const trimmedQuery = (query || "").trim();
+      let candidateRows = [];
+      const canUseFts =
+        trimmedQuery &&
+        schema.tables.has("messages_fts") &&
+        (schema.ftsCols.has("content") || schema.ftsCols.has("text"));
 
-    if (canUseFts) {
-      // Try Obelisk FTS5 match via rowid or message_id join, falling back to LIKE for short CJK terms.
-      const escapedTerms = trimmedQuery
-        .split(/\s+/)
-        .filter(Boolean)
-        .map((t) => `"${t.replaceAll('"', '""')}"`)
-        .join(" AND ");
-      const joinSql = schema.ftsCols.has("message_id")
-        ? `JOIN messages m ON m.${schema.msgIdCol} = messages_fts.message_id`
-        : `JOIN messages m ON m.rowid = messages_fts.rowid`;
-      const extraWhere = where.length > 0 ? `AND ${where.join(" AND ")}` : "";
-      try {
+      if (canUseFts) {
+        // Try Obelisk FTS5 match via message_id/uuid/rowid join, falling back to LIKE for CJK terms.
+        const ftsMatchExpr = rawFts
+          ? trimmedQuery
+          : trimmedQuery
+              .split(/\s+/)
+              .filter(Boolean)
+              .map((t) => `"${t.replaceAll('"', '""')}"`)
+              .join(" AND ");
+        const joinSql = schema.ftsCols.has("message_id")
+          ? `JOIN messages m ON m.${schema.msgIdCol} = messages_fts.message_id`
+          : schema.ftsCols.has("uuid") && schema.msgCols.has("uuid")
+            ? `JOIN messages m ON m.uuid = messages_fts.uuid`
+            : `JOIN messages m ON m.rowid = messages_fts.rowid`;
+        const extraWhere = where.length > 0 ? `AND ${where.join(" AND ")}` : "";
+        try {
+          candidateRows = db
+            .prepare(
+              `SELECT
+                 m.rowid AS _rowid,
+                 m.${schema.msgIdCol} AS message_id,
+                 m.${schema.msgSessionCol} AS session_id,
+                 ${roleExpr} AS role,
+                 m.${schema.msgTextCol} AS content,
+                 ${modelExpr} AS model,
+                 ${tsExpr} AS created_at,
+                 ${titleExpr} AS session_title,
+                 ${sourceExpr} AS source,
+                 ${projectExpr} AS project,
+                 ${branchExpr} AS git_branch,
+                 bm25(messages_fts) AS rank
+               FROM messages_fts
+               ${joinSql}
+               LEFT JOIN sessions s ON s.id = m.${schema.msgSessionCol}
+               WHERE messages_fts MATCH ?
+               ${extraWhere}
+               ORDER BY rank ASC, m.rowid DESC
+               LIMIT ?`,
+            )
+            .all(ftsMatchExpr, ...params, safeLimit * 4);
+        } catch {
+          candidateRows = [];
+        }
+      }
+
+      if (candidateRows.length === 0) {
+        const likeWhere = [...where];
+        const likeParams = [...params];
+        if (trimmedQuery) {
+          for (const token of trimmedQuery.split(/\s+/).filter(Boolean)) {
+            if (schema.sessionTitleCol) {
+              likeWhere.push(`(m.${schema.msgTextCol} LIKE ? OR s.${schema.sessionTitleCol} LIKE ?)`);
+              likeParams.push(`%${token}%`, `%${token}%`);
+            } else {
+              likeWhere.push(`m.${schema.msgTextCol} LIKE ?`);
+              likeParams.push(`%${token}%`);
+            }
+          }
+        }
+        const whereSql = likeWhere.length > 0 ? `WHERE ${likeWhere.join(" AND ")}` : "";
         candidateRows = db
           .prepare(
             `SELECT
@@ -845,117 +1103,225 @@ export function searchExternalObeliskDb(
                m.${schema.msgSessionCol} AS session_id,
                ${roleExpr} AS role,
                m.${schema.msgTextCol} AS content,
+               ${modelExpr} AS model,
                ${tsExpr} AS created_at,
                ${titleExpr} AS session_title,
-               ${sourceExpr} AS source
-             FROM messages_fts
-             ${joinSql}
+               ${sourceExpr} AS source,
+               ${projectExpr} AS project,
+               ${branchExpr} AS git_branch,
+               NULL AS rank
+             FROM messages m
              LEFT JOIN sessions s ON s.id = m.${schema.msgSessionCol}
-             WHERE messages_fts MATCH ?
-             ${extraWhere}
+             ${whereSql}
+             ORDER BY m.rowid DESC
              LIMIT ?`,
           )
-          .all(escapedTerms, ...params, safeLimit * 4);
-      } catch {
-        candidateRows = [];
+          .all(...likeParams, safeLimit * 4);
       }
-    }
 
-    if (candidateRows.length === 0) {
-      const likeWhere = [...where];
-      const likeParams = [...params];
-      if (trimmedQuery) {
-        for (const token of trimmedQuery.split(/\s+/).filter(Boolean)) {
-          likeWhere.push(`m.${schema.msgTextCol} LIKE ?`);
-          likeParams.push(`%${token}%`);
+      const filtered = candidateRows
+        .filter((row) => {
+          if (sinceMs === null && untilMs === null) return true;
+          const tsMs = toTimestampMsSafe(row.created_at);
+          if (tsMs === null) return false;
+          if (sinceMs !== null && tsMs < sinceMs) return false;
+          if (untilMs !== null && tsMs > untilMs) return false;
+          return true;
+        })
+        .slice(0, safeLimit);
+
+      const orderSql = schema.msgTurnCol ? `ORDER BY m.${schema.msgTurnCol} ASC, m.rowid ASC` : `ORDER BY m.rowid ASC`;
+      const metaFilter = schema.msgIsMetaCol ? `AND COALESCE(m.${schema.msgIsMetaCol}, 0) = 0` : "";
+      const sessionMsgsStmt = db.prepare(
+        `SELECT
+           m.rowid AS _rowid,
+           m.${schema.msgIdCol} AS message_id,
+           ${roleExpr} AS role,
+           m.${schema.msgTextCol} AS content,
+           ${modelExpr} AS model,
+           ${tsExpr} AS created_at
+         FROM messages m
+         WHERE m.${schema.msgSessionCol} = ?
+         ${metaFilter}
+         ${orderSql}`,
+      );
+
+      const sessionCache = new Map();
+      return filtered.map((row) => {
+        let allMsgs = sessionCache.get(row.session_id);
+        if (!allMsgs) {
+          allMsgs = sessionMsgsStmt.all(row.session_id);
+          sessionCache.set(row.session_id, allMsgs);
         }
+        const matchPos = allMsgs.findIndex((m) => String(m.message_id) === String(row.message_id));
+        const start = Math.max(0, (matchPos >= 0 ? matchPos : 0) - safeBefore);
+        const end = Math.min(allMsgs.length - 1, (matchPos >= 0 ? matchPos : 0) + safeAfter);
+        const windowRows = matchPos >= 0 ? allMsgs.slice(start, end + 1) : [row];
+
+        return {
+          source: `obelisk:${row.source}`,
+          session_id: String(row.session_id),
+          session_title: row.session_title,
+          ...(row.project ? { project: row.project } : {}),
+          ...(row.git_branch ? { git_branch: row.git_branch } : {}),
+          match: {
+            message_id: String(row.message_id),
+            turn_index: matchPos >= 0 ? matchPos : 0,
+            role: row.role,
+            created_at: String(row.created_at ?? ""),
+            content: row.content,
+            model: row.model ?? null,
+            rank: row.rank === null || row.rank === undefined ? null : Number(row.rank),
+          },
+          context: windowRows.map((c, i) => ({
+            message_id: String(c.message_id),
+            turn_index: start + i,
+            role: c.role,
+            created_at: String(c.created_at ?? ""),
+            content: c.content,
+            model: c.model ?? null,
+            is_match: String(c.message_id) === String(row.message_id),
+          })),
+        };
+      });
+    },
+    [],
+  );
+}
+
+export function getExternalObeliskSessionContext(
+  obeliskDbPath,
+  sessionId,
+  { messageId = null, turnIndex = null, before = 2, after = 2, limit = 20, offset = 0 } = {},
+) {
+  if (!sessionId || !obeliskDbPath || !fs.existsSync(obeliskDbPath)) {
+    return null;
+  }
+
+  return runExternalObeliskSafe(
+    obeliskDbPath,
+    (db) => {
+      const schema = inspectExternalObeliskSchema(db);
+      if (!schema || !schema.msgTextCol) {
+        return null;
       }
-      const whereSql = likeWhere.length > 0 ? `WHERE ${likeWhere.join(" AND ")}` : "";
-      candidateRows = db
+
+      const titleExpr = schema.sessionTitleCol ? `COALESCE(s.${schema.sessionTitleCol}, '')` : "''";
+      const sourceExpr = schema.sessionSourceCol
+        ? `COALESCE(s.${schema.sessionSourceCol}, 'obelisk')`
+        : "'obelisk'";
+      const createdExpr = schema.sessionCreatedCol ? `s.${schema.sessionCreatedCol}` : "''";
+      const updatedExpr = schema.sessionUpdatedCol ? `s.${schema.sessionUpdatedCol}` : createdExpr;
+      const projectExpr = schema.sessionProjectCol ? `s.${schema.sessionProjectCol}` : "NULL";
+      const branchExpr = schema.sessionBranchCol ? `s.${schema.sessionBranchCol}` : "NULL";
+
+      const session = db
+        .prepare(
+          `SELECT
+             s.id AS id,
+             ${sourceExpr} AS source,
+             ${titleExpr} AS title,
+             ${projectExpr} AS project,
+             ${branchExpr} AS git_branch,
+             ${createdExpr} AS created_at,
+             ${updatedExpr} AS updated_at
+           FROM sessions s
+           WHERE s.id = ?`,
+        )
+        .get(sessionId);
+      if (!session) {
+        return null;
+      }
+
+      const roleExpr = schema.msgRoleCol ? `COALESCE(m.${schema.msgRoleCol}, 'unknown')` : "'unknown'";
+      const modelExpr = schema.msgModelCol ? `m.${schema.msgModelCol}` : "NULL";
+      const parentExpr = schema.msgParentCol ? `m.${schema.msgParentCol}` : "NULL";
+      const tsExpr = schema.msgTsCol ? `m.${schema.msgTsCol}` : "''";
+      const metaFilter = schema.msgIsMetaCol ? `AND COALESCE(m.${schema.msgIsMetaCol}, 0) = 0` : "";
+      const orderSql = schema.msgTurnCol ? `ORDER BY m.${schema.msgTurnCol} ASC, m.rowid ASC` : `ORDER BY m.rowid ASC`;
+
+      const allMsgs = db
         .prepare(
           `SELECT
              m.rowid AS _rowid,
              m.${schema.msgIdCol} AS message_id,
-             m.${schema.msgSessionCol} AS session_id,
+             ${parentExpr} AS parent_uuid,
              ${roleExpr} AS role,
              m.${schema.msgTextCol} AS content,
-             ${tsExpr} AS created_at,
-             ${titleExpr} AS session_title,
-             ${sourceExpr} AS source
+             ${modelExpr} AS model,
+             ${tsExpr} AS created_at
            FROM messages m
-           LEFT JOIN sessions s ON s.id = m.${schema.msgSessionCol}
-           ${whereSql}
-           ORDER BY m.rowid DESC
-           LIMIT ?`,
+           WHERE m.${schema.msgSessionCol} = ?
+           ${metaFilter}
+           ${orderSql}`,
         )
-        .all(...likeParams, safeLimit * 4);
-    }
+        .all(sessionId);
 
-    const filtered = candidateRows
-      .filter((row) => {
-        if (sinceMs === null && untilMs === null) return true;
-        const tsMs = toTimestampMsSafe(row.created_at);
-        if (tsMs === null) return false;
-        if (sinceMs !== null && tsMs < sinceMs) return false;
-        if (untilMs !== null && tsMs > untilMs) return false;
-        return true;
-      })
-      .slice(0, safeLimit);
-
-    const sessionMsgsStmt = db.prepare(
-      `SELECT
-         m.rowid AS _rowid,
-         m.${schema.msgIdCol} AS message_id,
-         ${roleExpr} AS role,
-         m.${schema.msgTextCol} AS content,
-         ${tsExpr} AS created_at
-       FROM messages m
-       WHERE m.${schema.msgSessionCol} = ?
-       ORDER BY m.rowid ASC`,
-    );
-
-    const sessionCache = new Map();
-    return filtered.map((row) => {
-      let allMsgs = sessionCache.get(row.session_id);
-      if (!allMsgs) {
-        allMsgs = sessionMsgsStmt.all(row.session_id);
-        sessionCache.set(row.session_id, allMsgs);
+      let anchorTurn = turnIndex;
+      let anchorMsgId = messageId;
+      if (messageId) {
+        const pos = allMsgs.findIndex((m) => String(m.message_id) === String(messageId));
+        if (pos < 0) {
+          return null;
+        }
+        anchorTurn = pos;
+        anchorMsgId = String(allMsgs[pos].message_id);
       }
-      const matchPos = allMsgs.findIndex((m) => String(m.message_id) === String(row.message_id));
-      const start = Math.max(0, (matchPos >= 0 ? matchPos : 0) - safeBefore);
-      const end = Math.min(allMsgs.length - 1, (matchPos >= 0 ? matchPos : 0) + safeAfter);
-      const windowRows = matchPos >= 0 ? allMsgs.slice(start, end + 1) : [row];
 
+      let windowStart = 0;
+      let windowMsgs;
+      if (anchorTurn !== null && anchorTurn !== undefined && Number.isFinite(Number(anchorTurn))) {
+        const t = Number(anchorTurn);
+        windowStart = Math.max(0, t - Math.max(0, Number(before) || 0));
+        const windowEnd = Math.min(allMsgs.length - 1, t + Math.max(0, Number(after) || 0));
+        windowMsgs = allMsgs.slice(windowStart, windowEnd + 1);
+      } else {
+        windowStart = Math.max(0, Number(offset) || 0);
+        const safeLimit = Math.max(1, Number(limit) || 20);
+        windowMsgs = allMsgs.slice(windowStart, windowStart + safeLimit);
+      }
+
+      const fullSource = `obelisk:${session.source}`;
       return {
-        source: `obelisk:${row.source}`,
-        session_id: String(row.session_id),
-        session_title: row.session_title,
-        match: {
-          message_id: String(row.message_id),
-          turn_index: matchPos >= 0 ? matchPos : 0,
-          role: row.role,
-          created_at: String(row.created_at ?? ""),
-          content: row.content,
-          model: null,
-          rank: null,
+        session: {
+          id: String(session.id),
+          source: fullSource,
+          title: session.title,
+          project: session.project ?? null,
+          git_branch: session.git_branch ?? null,
+          created_at: String(session.created_at ?? ""),
+          updated_at: String(session.updated_at ?? ""),
+          message_count: allMsgs.length,
         },
-        context: windowRows.map((c, i) => ({
-          message_id: String(c.message_id),
-          turn_index: start + i,
-          role: c.role,
-          created_at: String(c.created_at ?? ""),
-          content: c.content,
-          model: null,
-          is_match: String(c.message_id) === String(row.message_id),
-        })),
+        anchor_message_id: anchorMsgId,
+        anchor_turn_index: anchorTurn,
+        messages: windowMsgs.map((r, i) => {
+          const turnIdx = windowStart + i;
+          return {
+            message_id: String(r.message_id),
+            session_id: String(session.id),
+            parent_uuid: r.parent_uuid ?? null,
+            turn_index: turnIdx,
+            source: fullSource,
+            role: r.role,
+            content: r.content,
+            model: r.model ?? null,
+            created_at: String(r.created_at ?? ""),
+            timestamp: String(r.created_at ?? ""),
+            is_match: anchorMsgId
+              ? String(r.message_id) === String(anchorMsgId)
+              : anchorTurn !== null && turnIdx === Number(anchorTurn),
+          };
+        }),
       };
-    });
-  });
+    },
+    null,
+  );
 }
 
 export function listExternalObeliskSessions(
   obeliskDbPath,
-  { since = null, until = null, query = null, limit = 20 } = {},
+  { source = null, since = null, until = null, query = null, limit = 20 } = {},
 ) {
   if (!obeliskDbPath || !fs.existsSync(obeliskDbPath)) {
     return [];
@@ -963,84 +1329,278 @@ export function listExternalObeliskSessions(
   const sinceMs = parseTimeBoundMs(since, { isEnd: false });
   const untilMs = parseTimeBoundMs(until, { isEnd: true });
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 20));
+  const normalizedSource =
+    source && String(source).startsWith("obelisk:")
+      ? String(source).slice("obelisk:".length)
+      : source;
 
-  return withReadonlyDb(obeliskDbPath, (db) => {
-    const schema = inspectExternalObeliskSchema(db);
-    if (!schema) return [];
+  return runExternalObeliskSafe(
+    obeliskDbPath,
+    (db) => {
+      const schema = inspectExternalObeliskSchema(db);
+      if (!schema) return [];
 
-    const titleExpr = schema.sessionTitleCol ? `COALESCE(s.${schema.sessionTitleCol}, '')` : "''";
-    const sourceExpr = schema.sessionSourceCol
-      ? `COALESCE(s.${schema.sessionSourceCol}, 'obelisk')`
-      : "'obelisk'";
-    const createdExpr = schema.sessionCreatedCol ? `s.${schema.sessionCreatedCol}` : "''";
-    const updatedExpr = schema.sessionUpdatedCol ? `s.${schema.sessionUpdatedCol}` : createdExpr;
+      const titleExpr = schema.sessionTitleCol ? `COALESCE(s.${schema.sessionTitleCol}, '')` : "''";
+      const sourceExpr = schema.sessionSourceCol
+        ? `COALESCE(s.${schema.sessionSourceCol}, 'obelisk')`
+        : "'obelisk'";
+      const projectExpr = schema.sessionProjectCol ? `s.${schema.sessionProjectCol}` : "NULL";
+      const branchExpr = schema.sessionBranchCol ? `s.${schema.sessionBranchCol}` : "NULL";
+      const createdExpr = schema.sessionCreatedCol ? `s.${schema.sessionCreatedCol}` : "''";
+      const updatedExpr = schema.sessionUpdatedCol ? `s.${schema.sessionUpdatedCol}` : createdExpr;
 
-    const where = [];
-    const params = [];
-    if (query && query.trim() && schema.sessionTitleCol) {
-      where.push(`s.${schema.sessionTitleCol} LIKE ?`);
-      params.push(`%${query.trim()}%`);
-    }
-    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
-    const rows = db
-      .prepare(
-        `SELECT
-           s.id AS id,
-           ${sourceExpr} AS source,
-           ${titleExpr} AS title,
-           ${createdExpr} AS created_at,
-           ${updatedExpr} AS updated_at,
-           (SELECT COUNT(*) FROM messages m WHERE m.${schema.msgSessionCol} = s.id) AS message_count
-         FROM sessions s
-         ${whereSql}
-         ORDER BY s.rowid DESC
-         LIMIT ?`,
-      )
-      .all(...params, safeLimit * 3);
+      const where = [];
+      const params = [];
+      if (schema.sessionVisibilityCol) {
+        where.push(`COALESCE(s.${schema.sessionVisibilityCol}, 'visible') != 'hidden'`);
+      }
+      if (normalizedSource && schema.sessionSourceCol) {
+        where.push(`s.${schema.sessionSourceCol} = ?`);
+        params.push(normalizedSource);
+      }
+      if (query && query.trim() && schema.sessionTitleCol) {
+        where.push(`s.${schema.sessionTitleCol} LIKE ?`);
+        params.push(`%${query.trim()}%`);
+      }
+      const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+      const msgCountMeta = schema.msgIsMetaCol ? `AND COALESCE(m.${schema.msgIsMetaCol}, 0) = 0` : "";
+      const rows = db
+        .prepare(
+          `SELECT
+             s.id AS id,
+             ${sourceExpr} AS source,
+             ${titleExpr} AS title,
+             ${projectExpr} AS project,
+             ${branchExpr} AS git_branch,
+             ${createdExpr} AS created_at,
+             ${updatedExpr} AS updated_at,
+             (SELECT COUNT(*) FROM messages m WHERE m.${schema.msgSessionCol} = s.id ${msgCountMeta}) AS message_count
+           FROM sessions s
+           ${whereSql}
+           ORDER BY s.rowid DESC
+           LIMIT ?`,
+        )
+        .all(...params, safeLimit * 3);
 
-    return rows
-      .filter((r) => {
-        if (sinceMs === null && untilMs === null) return true;
-        const tsMs = toTimestampMsSafe(r.updated_at || r.created_at);
-        if (tsMs === null) return false;
-        if (sinceMs !== null && tsMs < sinceMs) return false;
-        if (untilMs !== null && tsMs > untilMs) return false;
-        return true;
-      })
-      .slice(0, safeLimit)
-      .map((r) => ({
-        id: String(r.id),
-        source: `obelisk:${r.source}`,
-        title: r.title,
-        project: null,
-        git_branch: null,
-        created_at: String(r.created_at ?? ""),
-        updated_at: String(r.updated_at ?? ""),
-        message_count: Number(r.message_count ?? 0),
+      return rows
+        .filter((r) => {
+          if (sinceMs === null && untilMs === null) return true;
+          const tsMs = toTimestampMsSafe(r.updated_at || r.created_at);
+          if (tsMs === null) return false;
+          if (sinceMs !== null && tsMs < sinceMs) return false;
+          if (untilMs !== null && tsMs > untilMs) return false;
+          return true;
+        })
+        .slice(0, safeLimit)
+        .map((r) => ({
+          id: String(r.id),
+          source: `obelisk:${r.source}`,
+          title: r.title,
+          project: r.project ?? null,
+          git_branch: r.git_branch ?? null,
+          created_at: String(r.created_at ?? ""),
+          updated_at: String(r.updated_at ?? ""),
+          message_count: Number(r.message_count ?? 0),
+        }));
+    },
+    [],
+  );
+}
+
+export function queryExternalObeliskMemories(
+  obeliskDbPath,
+  { block = null, query = null, limit = 50 } = {},
+) {
+  if (!obeliskDbPath || !fs.existsSync(obeliskDbPath)) {
+    return [];
+  }
+  const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+
+  return runExternalObeliskSafe(
+    obeliskDbPath,
+    (db) => {
+      const schema = inspectExternalObeliskSchema(db);
+      if (!schema || !schema.tables.has("memories") || !schema.memContentCol) {
+        return [];
+      }
+
+      const keyExpr = schema.memKeyCol ? `COALESCE(m.${schema.memKeyCol}, '')` : "''";
+      const blockExpr = schema.memBlockCol ? `COALESCE(m.${schema.memBlockCol}, 'obelisk')` : "'obelisk'";
+      const tsExpr = schema.memTsCol ? `COALESCE(m.${schema.memTsCol}, '')` : "''";
+      const srcExpr = schema.memSourceCol ? `m.${schema.memSourceCol}` : "NULL";
+
+      const where = [];
+      const params = [];
+      if (schema.memDeletedCol) {
+        where.push(`m.${schema.memDeletedCol} IS NULL`);
+      }
+      if (block && schema.memBlockCol) {
+        where.push(`m.${schema.memBlockCol} = ?`);
+        params.push(block);
+      }
+
+      const trimmedQuery = (query || "").trim();
+      let rows = [];
+      if (trimmedQuery && schema.tables.has("memories_fts")) {
+        const escaped = trimmedQuery
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((t) => `"${t.replaceAll('"', '""')}"`)
+          .join(" AND ");
+        const joinSql = schema.memFtsCols.has("memory_id")
+          ? `JOIN memories m ON m.${schema.memIdCol} = memories_fts.memory_id`
+          : `JOIN memories m ON m.rowid = memories_fts.rowid`;
+        const extraWhere = where.length > 0 ? `AND ${where.join(" AND ")}` : "";
+        try {
+          rows = db
+            .prepare(
+              `SELECT
+                 m.${schema.memIdCol} AS id,
+                 ${blockExpr} AS block,
+                 ${keyExpr} AS key,
+                 m.${schema.memContentCol} AS content,
+                 ${tsExpr} AS observed_at,
+                 ${srcExpr} AS source
+               FROM memories_fts
+               ${joinSql}
+               WHERE memories_fts MATCH ?
+               ${extraWhere}
+               ORDER BY bm25(memories_fts) ASC, m.rowid DESC
+               LIMIT ?`,
+            )
+            .all(escaped, ...params, safeLimit);
+        } catch {
+          rows = [];
+        }
+      }
+
+      if (rows.length === 0) {
+        const likeWhere = [...where];
+        const likeParams = [...params];
+        if (trimmedQuery) {
+          for (const token of trimmedQuery.split(/\s+/).filter(Boolean)) {
+            if (schema.memKeyCol) {
+              likeWhere.push(`(m.${schema.memContentCol} LIKE ? OR m.${schema.memKeyCol} LIKE ?)`);
+              likeParams.push(`%${token}%`, `%${token}%`);
+            } else {
+              likeWhere.push(`m.${schema.memContentCol} LIKE ?`);
+              likeParams.push(`%${token}%`);
+            }
+          }
+        }
+        const whereSql = likeWhere.length > 0 ? `WHERE ${likeWhere.join(" AND ")}` : "";
+        rows = db
+          .prepare(
+            `SELECT
+               m.${schema.memIdCol} AS id,
+               ${blockExpr} AS block,
+               ${keyExpr} AS key,
+               m.${schema.memContentCol} AS content,
+               ${tsExpr} AS observed_at,
+               ${srcExpr} AS source
+             FROM memories m
+             ${whereSql}
+             ORDER BY m.rowid DESC
+             LIMIT ?`,
+          )
+          .all(...likeParams, safeLimit);
+      }
+
+      return rows.map((r) => ({
+        id: `obelisk:${r.id}`,
+        tier: "obelisk",
+        block: String(r.block || "obelisk"),
+        key: String(r.key || r.id),
+        content: String(r.content || ""),
+        observed_at: String(r.observed_at || ""),
+        retired_at: null,
+        reason: null,
+        source: r.source ? `obelisk:${r.source}` : "obelisk",
+        pinned: 0,
       }));
+    },
+    [],
+  );
+}
+
+function mergeFederatedSessions(localSessions, externalSessions, { limit = 20, offset = 0 } = {}) {
+  const seen = new Set();
+  const merged = [];
+  for (const s of [...localSessions, ...externalSessions]) {
+    if (seen.has(s.id)) continue;
+    seen.add(s.id);
+    merged.push(s);
+  }
+  merged.sort((a, b) => {
+    const aMs = toTimestampMsSafe(a.updated_at || a.created_at) ?? 0;
+    const bMs = toTimestampMsSafe(b.updated_at || b.created_at) ?? 0;
+    return bMs - aMs;
   });
+  const safeOffset = Math.max(0, Number(offset) || 0);
+  const safeLimit = Math.max(1, Number(limit) || 20);
+  return merged.slice(safeOffset, safeOffset + safeLimit);
+}
+
+function mergeFederatedSearchHits(localHits, externalHits, { limit = 10 } = {}) {
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 10));
+  const seen = new Set();
+  const dedup = (arr) => {
+    const out = [];
+    for (const h of arr) {
+      const key = `${h.session_id}:${h.match?.message_id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(h);
+    }
+    return out;
+  };
+
+  const localClean = dedup(localHits);
+  const extClean = dedup(externalHits);
+  if (extClean.length === 0) {
+    return localClean.slice(0, safeLimit);
+  }
+  if (localClean.length === 0) {
+    return extClean.slice(0, safeLimit);
+  }
+
+  // Fair rank-aware interleave so neither local archive nor external Obelisk starves the other
+  // when both have strong matches (raw BM25 magnitudes across separate SQLite DBs are incomparable).
+  const scored = [];
+  localClean.forEach((hit, idx) => {
+    const tsMs = toTimestampMsSafe(hit.match?.created_at) ?? 0;
+    scored.push({ hit, posScore: 1 / (idx + 1), tsMs });
+  });
+  extClean.forEach((hit, idx) => {
+    const tsMs = toTimestampMsSafe(hit.match?.created_at) ?? 0;
+    scored.push({ hit, posScore: 1 / (idx + 1), tsMs });
+  });
+
+  scored.sort((a, b) => {
+    if (Math.abs(a.posScore - b.posScore) > 1e-9) {
+      return b.posScore - a.posScore;
+    }
+    return b.tsMs - a.tsMs;
+  });
+
+  return scored.slice(0, safeLimit).map((item) => item.hit);
 }
 
 /**
  * Create an Obelisk-compatible query API object over the cold archive DB
- * (plus optional read-only external Obelisk SQLite federation).
+ * (plus read-only external Obelisk SQLite federation when `obeliskDbPath` is set).
  */
 export function createObeliskQueryApi(archiveDbPath, { obeliskDbPath = null } = {}) {
   const ensureDb = () => openColdDb(archiveDbPath);
+  const shouldUseExternal = (includeObelisk) =>
+    includeObelisk === undefined ? Boolean(obeliskDbPath) : Boolean(includeObelisk && obeliskDbPath);
 
   return {
-    overview({ includeObelisk = false } = {}) {
+    overview({ includeObelisk } = {}) {
       const local = withColdDb(archiveDbPath, (db) => getColdArchiveStats(db));
-      let externalObelisk = null;
-      if (includeObelisk && obeliskDbPath && fs.existsSync(obeliskDbPath)) {
-        externalObelisk = withReadonlyDb(obeliskDbPath, (odb) => {
-          const schema = inspectExternalObeliskSchema(odb);
-          if (!schema) return null;
-          const sCount = Number(odb.prepare("SELECT COUNT(*) AS c FROM sessions").get()?.c ?? 0);
-          const mCount = Number(odb.prepare("SELECT COUNT(*) AS c FROM messages").get()?.c ?? 0);
-          return { path: obeliskDbPath, sessionCount: sCount, messageCount: mCount };
-        });
-      }
+      const externalObelisk = shouldUseExternal(includeObelisk)
+        ? getExternalObeliskOverview(obeliskDbPath)
+        : null;
       return {
         archiveDbPath,
         ...local,
@@ -1049,62 +1609,135 @@ export function createObeliskQueryApi(archiveDbPath, { obeliskDbPath = null } = 
     },
 
     sessions(opts = {}) {
-      const db = ensureDb();
-      let results;
-      try {
-        results = listColdSessions(db, opts);
-      } finally {
-        db.close();
+      const routing = normalizeSourceRouting(opts.source);
+      const useExt = shouldUseExternal(opts.includeObelisk) && routing.queryExternal;
+      const safeLimit = Math.max(1, Number(opts.limit) || 20);
+      const safeOffset = Math.max(0, Number(opts.offset) || 0);
+      const fetchWindow = useExt ? safeLimit + safeOffset : safeLimit;
+
+      let local = [];
+      if (routing.queryLocal) {
+        const db = ensureDb();
+        try {
+          local = listColdSessions(db, {
+            ...opts,
+            source: routing.localSource,
+            limit: fetchWindow,
+            offset: useExt ? 0 : safeOffset,
+          });
+        } finally {
+          db.close();
+        }
       }
-      if (opts.includeObelisk && obeliskDbPath && fs.existsSync(obeliskDbPath)) {
-        const ext = listExternalObeliskSessions(obeliskDbPath, opts);
-        results = [...results, ...ext].slice(0, Math.max(1, Number(opts.limit) || 20));
+
+      if (!useExt) {
+        return local;
       }
-      return results;
+
+      const ext = listExternalObeliskSessions(obeliskDbPath, {
+        ...opts,
+        source: routing.externalSource,
+        limit: fetchWindow,
+      });
+      return mergeFederatedSessions(local, ext, { limit: safeLimit, offset: safeOffset });
     },
 
     search(query, opts = {}) {
-      const db = ensureDb();
-      let results;
-      try {
-        results = searchColdArchive(db, { ...opts, query });
-      } finally {
-        db.close();
+      const routing = normalizeSourceRouting(opts.source);
+      const useExt = shouldUseExternal(opts.includeObelisk) && routing.queryExternal;
+      const safeLimit = Math.max(1, Math.min(100, Number(opts.limit) || 10));
+
+      let local = [];
+      if (routing.queryLocal) {
+        const db = ensureDb();
+        try {
+          local = searchColdArchive(db, {
+            ...opts,
+            source: routing.localSource,
+            query,
+            limit: safeLimit,
+          });
+        } finally {
+          db.close();
+        }
       }
-      if (opts.includeObelisk && obeliskDbPath && fs.existsSync(obeliskDbPath)) {
-        const ext = searchExternalObeliskDb(obeliskDbPath, { ...opts, query });
-        results = [...results, ...ext].slice(0, Math.max(1, Number(opts.limit) || 10));
+
+      if (!useExt) {
+        return local;
       }
-      return results;
+
+      const ext = searchExternalObeliskDb(obeliskDbPath, {
+        ...opts,
+        source: routing.externalSource,
+        query,
+        limit: safeLimit,
+      });
+      return mergeFederatedSearchHits(local, ext, { limit: safeLimit });
     },
 
     messages(sessionId, opts = {}) {
-      const db = ensureDb();
-      try {
-        return getSessionContext(db, sessionId, opts);
-      } finally {
-        db.close();
+      const routing = normalizeSourceRouting(opts.source);
+      const useExt = shouldUseExternal(opts.includeObelisk) && routing.queryExternal;
+
+      if (routing.queryLocal) {
+        const db = ensureDb();
+        try {
+          const localCtx = getSessionContext(db, sessionId, opts);
+          if (localCtx) {
+            return localCtx;
+          }
+        } finally {
+          db.close();
+        }
       }
+
+      if (useExt) {
+        return getExternalObeliskSessionContext(obeliskDbPath, sessionId, opts);
+      }
+      return null;
     },
 
     memories(opts = {}) {
-      const db = ensureDb();
-      try {
-        return queryColdMemories(db, opts);
-      } finally {
-        db.close();
+      const useExt = shouldUseExternal(opts.includeObelisk);
+      const safeLimit = Math.max(1, Math.min(200, Number(opts.limit) || 50));
+
+      let local = [];
+      if (opts.tier !== "obelisk") {
+        const db = ensureDb();
+        try {
+          local = queryColdMemories(db, { ...opts, limit: safeLimit });
+        } finally {
+          db.close();
+        }
       }
+
+      if (!useExt || opts.tier === "hot" || opts.tier === "archive") {
+        return local;
+      }
+
+      const ext = queryExternalObeliskMemories(obeliskDbPath, {
+        block: opts.block,
+        query: opts.query,
+        limit: safeLimit,
+      });
+      return [...local, ...ext].slice(0, safeLimit);
     },
 
-    sql(sqlText, params = []) {
+    sql(sqlText, params = [], { target = "local" } = {}) {
       if (typeof sqlText !== "string" || !sqlText.trim()) {
         throw new MemoryValidationError("sql query must be a non-empty string");
       }
-      if (!fs.existsSync(archiveDbPath)) {
+      let targetDbPath = archiveDbPath;
+      if (target === "obelisk") {
+        if (!obeliskDbPath || !fs.existsSync(obeliskDbPath)) {
+          throw new MemoryError("external Obelisk database is not configured or does not exist");
+        }
+        targetDbPath = obeliskDbPath;
+      } else if (!fs.existsSync(archiveDbPath)) {
         const initDb = openColdDb(archiveDbPath);
         initDb.close();
       }
-      return withReadonlyDb(archiveDbPath, (roDb) => {
+      return withReadonlyDb(targetDbPath, (roDb) => {
         try {
           return roDb.prepare(sqlText).all(...(Array.isArray(params) ? params : []));
         } catch (err) {

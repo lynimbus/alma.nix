@@ -12,6 +12,7 @@ import { MemoryError } from "./errors.mjs";
 import { getMemoryHistory } from "./git-store.mjs";
 import { CORE_BLOCKS, formatHotEntryLine, loadHotState } from "./hot-store.mjs";
 import { startMcpServer } from "./mcp.mjs";
+import { searchColdWithSelector } from "./selector.mjs";
 import {
   compileMemoryBlocks,
   getMemoryStatus,
@@ -71,7 +72,11 @@ Global Options:
   --db-path <path>               Override path to Alma chat_threads.db
   --archive-db <path>            Override path to cold archive.sqlite
   --compiled-memory-path <path>  Override output MEMORY.md path
-  --obelisk-db <path>            Optional external Obelisk SQLite DB path (read-only)
+  --obelisk-db <path>            Optional external Obelisk SQLite DB path (read-only, auto-federated)
+  --local-only / --no-obelisk    Query local cold archive only even if obeliskDbPath is configured
+  --selector-mode <mode>         Cold relevance selector mode: auto | heuristic | llm | off
+  --no-selector                  Disable cold relevance selector
+  --summary-only                 Emit lightweight relevance summaries without full context turns
   --json                         Emit machine-readable JSON output
   -h, --help                     Show this help message`);
 }
@@ -131,7 +136,7 @@ export function parseCli(argv = process.argv.slice(2)) {
       commit: { type: "boolean", default: false },
       "legacy-memory": { type: "string" },
 
-      // Cold search / Obelisk options
+      // Cold search / Obelisk & selector options
       query: { type: "string" },
       since: { type: "string" },
       until: { type: "string" },
@@ -140,11 +145,21 @@ export function parseCli(argv = process.argv.slice(2)) {
       turn: { type: "string" },
       role: { type: "string" },
       tier: { type: "string" },
+      target: { type: "string" },
       before: { type: "string" },
       after: { type: "string" },
       limit: { type: "string" },
       offset: { type: "string" },
       "include-obelisk": { type: "boolean", default: false },
+      "no-obelisk": { type: "boolean", default: false },
+      "local-only": { type: "boolean", default: false },
+      "selector-mode": { type: "string" },
+      "no-selector": { type: "boolean", default: false },
+      "max-selected": { type: "string" },
+      "max-candidates": { type: "string" },
+      "context-hint": { type: "string" },
+      "exclude-id": { type: "string", multiple: true },
+      "summary-only": { type: "boolean", default: false },
       "raw-fts": { type: "boolean", default: false },
     },
   });
@@ -169,6 +184,16 @@ export function parseCli(argv = process.argv.slice(2)) {
   if (values["obelisk-db"]) coldOverrides.obeliskDbPath = values["obelisk-db"];
   if (values.before !== undefined) coldOverrides.contextBefore = parseIntOpt(values.before, "before");
   if (values.after !== undefined) coldOverrides.contextAfter = parseIntOpt(values.after, "after");
+  const selectorOverrides = {};
+  if (values["selector-mode"]) selectorOverrides.mode = values["selector-mode"];
+  if (values["no-selector"]) selectorOverrides.enabled = false;
+  if (values["max-selected"])
+    selectorOverrides.maxSelected = parseIntOpt(values["max-selected"], "max-selected");
+  if (values["max-candidates"])
+    selectorOverrides.maxCandidates = parseIntOpt(values["max-candidates"], "max-candidates");
+  if (Object.keys(selectorOverrides).length > 0) {
+    coldOverrides.selector = selectorOverrides;
+  }
 
   const distillOverrides = {};
   if (values["api-url"]) distillOverrides.apiUrl = values["api-url"];
@@ -204,18 +229,48 @@ export function parseCli(argv = process.argv.slice(2)) {
   };
 }
 
-function formatSearchResultsHuman(hits) {
-  if (hits.length === 0) {
-    return "No matching archived turns found.";
+function resolveIncludeObeliskFlag(values) {
+  if (values["no-obelisk"] || values["local-only"]) {
+    return false;
   }
+  if (values["include-obelisk"]) {
+    return true;
+  }
+  return undefined;
+}
+
+function formatSearchResultsHuman(result, { summaryOnly = false } = {}) {
+  const hits = Array.isArray(result) ? result : result?.hits ?? [];
   const lines = [];
+  if (!Array.isArray(result) && result?.summary) {
+    const modeTag = result.selector?.mode ? `mode=${result.selector.mode}` : "";
+    const fbTag = result.selector?.fallback ? ", fallback=heuristic" : "";
+    lines.push(`[冷层检索摘要${modeTag ? ` (${modeTag}${fbTag})` : ""}]`);
+    lines.push(result.summary);
+    lines.push("");
+  }
+  if (hits.length === 0) {
+    return lines.length > 0 ? lines.join("\n").trimEnd() : "No matching archived turns found.";
+  }
   hits.forEach((hit, idx) => {
+    const scoreStr =
+      hit.selection?.score !== null && hit.selection?.score !== undefined
+        ? ` | score=${hit.selection.score}`
+        : "";
     lines.push(
-      `=== [${idx + 1}] ${hit.session_title || "(untitled)"} (${hit.source} | session=${hit.session_id} | match=${hit.match.message_id}) ===`,
+      `=== [${idx + 1}] ${hit.session_title || "(untitled)"} (${hit.source} | session=${hit.session_id} | match=${hit.match.message_id}${scoreStr}) ===`,
     );
-    for (const turn of hit.context) {
-      const marker = turn.is_match ? ">>>" : "   ";
-      lines.push(`${marker} [#${turn.turn_index} ${turn.created_at}] ${turn.role}: ${turn.content}`);
+    if (hit.selection?.reason) {
+      lines.push(`    相关性：${hit.selection.reason}`);
+    }
+    if (hit.selection?.summary) {
+      lines.push(`    摘要：${hit.selection.summary}`);
+    }
+    if (!summaryOnly && Array.isArray(hit.context)) {
+      for (const turn of hit.context) {
+        const marker = turn.is_match ? ">>>" : "   ";
+        lines.push(`${marker} [#${turn.turn_index} ${turn.created_at}] ${turn.role}: ${turn.content}`);
+      }
     }
     lines.push("");
   });
@@ -387,7 +442,8 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
       const obelisk = createObeliskQueryApi(cfg.archiveDbPath, {
         obeliskDbPath: cfg.cold.obeliskDbPath,
       });
-      const hits = obelisk.search(query, {
+      const result = await searchColdWithSelector(obelisk, query, cfg, {
+        contextHint: values["context-hint"] ?? "",
         since: values.since,
         until: values.until,
         sessionId: values.session,
@@ -395,11 +451,26 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
         source: values.source,
         before: values.before !== undefined ? parseIntOpt(values.before, "before") : cfg.cold.contextBefore,
         after: values.after !== undefined ? parseIntOpt(values.after, "after") : cfg.cold.contextAfter,
-        limit: values.limit ? parseIntOpt(values.limit, "limit") : 10,
-        includeObelisk: values["include-obelisk"],
+        limit: values.limit ? parseIntOpt(values.limit, "limit") : undefined,
+        maxSelected: values["max-selected"] ? parseIntOpt(values["max-selected"], "max-selected") : undefined,
+        maxCandidates: values["max-candidates"]
+          ? parseIntOpt(values["max-candidates"], "max-candidates")
+          : undefined,
+        includeObelisk: resolveIncludeObeliskFlag(values),
+        select: values["no-selector"] ? false : undefined,
+        selectorMode: values["selector-mode"],
+        excludeMessageIds: values["exclude-id"] ?? [],
+        summaryOnly: values["summary-only"],
         rawFts: values["raw-fts"],
+        callSelectorApi: deps.callSelectorApi,
+        fetchImpl: deps.fetchImpl,
+        now: now(),
       });
-      log(values.json ? JSON.stringify(hits, null, 2) : formatSearchResultsHuman(hits));
+      log(
+        values.json
+          ? JSON.stringify(result, null, 2)
+          : formatSearchResultsHuman(result, { summaryOnly: values["summary-only"] }),
+      );
       return 0;
     }
 
@@ -411,10 +482,12 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
       const ctx = obelisk.messages(sessionId, {
         messageId: values.message ?? null,
         turnIndex: values.turn !== undefined ? parseIntOpt(values.turn, "turn") : null,
+        source: values.source,
         before: values.before !== undefined ? parseIntOpt(values.before, "before") : cfg.cold.contextBefore,
         after: values.after !== undefined ? parseIntOpt(values.after, "after") : cfg.cold.contextAfter,
         limit: values.limit ? parseIntOpt(values.limit, "limit") : 20,
         offset: values.offset ? parseIntOpt(values.offset, "offset") : 0,
+        includeObelisk: resolveIncludeObeliskFlag(values),
       });
       if (!ctx) {
         throw new MemoryError(`session or message not found: ${sessionId}`);
@@ -422,7 +495,7 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
       if (values.json) {
         log(JSON.stringify(ctx, null, 2));
       } else {
-        log(`=== ${ctx.session.title || "(untitled)"} (${ctx.session.id}) ===`);
+        log(`=== ${ctx.session.title || "(untitled)"} (${ctx.session.source} | ${ctx.session.id}) ===`);
         for (const m of ctx.messages) {
           const marker = m.is_match ? ">>>" : "   ";
           log(`${marker} [#${m.turn_index} ${m.created_at}] ${m.role}: ${m.content}`);
@@ -439,9 +512,10 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
       const obelisk = createObeliskQueryApi(cfg.archiveDbPath, {
         obeliskDbPath: cfg.cold.obeliskDbPath,
       });
+      const includeObelisk = resolveIncludeObeliskFlag(values);
       let result;
       if (action === "overview") {
-        result = obelisk.overview({ includeObelisk: values["include-obelisk"] });
+        result = obelisk.overview({ includeObelisk });
       } else if (action === "sessions") {
         result = obelisk.sessions({
           source: values.source,
@@ -450,10 +524,11 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
           query: values.query ?? args.slice(1).join(" "),
           limit: values.limit ? parseIntOpt(values.limit, "limit") : 20,
           offset: values.offset ? parseIntOpt(values.offset, "offset") : 0,
-          includeObelisk: values["include-obelisk"],
+          includeObelisk,
         });
       } else if (action === "search") {
-        result = obelisk.search(values.query ?? args.slice(1).join(" "), {
+        result = await searchColdWithSelector(obelisk, values.query ?? args.slice(1).join(" "), cfg, {
+          contextHint: values["context-hint"] ?? "",
           since: values.since,
           until: values.until,
           sessionId: values.session,
@@ -461,18 +536,31 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
           source: values.source,
           before: values.before !== undefined ? parseIntOpt(values.before, "before") : cfg.cold.contextBefore,
           after: values.after !== undefined ? parseIntOpt(values.after, "after") : cfg.cold.contextAfter,
-          limit: values.limit ? parseIntOpt(values.limit, "limit") : 10,
-          includeObelisk: values["include-obelisk"],
+          limit: values.limit ? parseIntOpt(values.limit, "limit") : undefined,
+          maxSelected: values["max-selected"] ? parseIntOpt(values["max-selected"], "max-selected") : undefined,
+          maxCandidates: values["max-candidates"]
+            ? parseIntOpt(values["max-candidates"], "max-candidates")
+            : undefined,
+          includeObelisk,
+          select: values["no-selector"] ? false : undefined,
+          selectorMode: values["selector-mode"],
+          excludeMessageIds: values["exclude-id"] ?? [],
+          summaryOnly: values["summary-only"],
           rawFts: values["raw-fts"],
+          callSelectorApi: deps.callSelectorApi,
+          fetchImpl: deps.fetchImpl,
+          now: now(),
         });
       } else if (action === "messages") {
         result = obelisk.messages(values.session ?? args[1], {
           messageId: values.message ?? null,
           turnIndex: values.turn !== undefined ? parseIntOpt(values.turn, "turn") : null,
+          source: values.source,
           before: values.before !== undefined ? parseIntOpt(values.before, "before") : cfg.cold.contextBefore,
           after: values.after !== undefined ? parseIntOpt(values.after, "after") : cfg.cold.contextAfter,
           limit: values.limit ? parseIntOpt(values.limit, "limit") : 20,
           offset: values.offset ? parseIntOpt(values.offset, "offset") : 0,
+          includeObelisk,
         });
       } else if (action === "memories") {
         result = obelisk.memories({
@@ -480,10 +568,11 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
           block: values.block,
           query: values.query ?? args.slice(1).join(" "),
           limit: values.limit ? parseIntOpt(values.limit, "limit") : 50,
+          includeObelisk,
         });
       } else if (action === "sql") {
         const sqlText = values.query ?? args.slice(1).join(" ");
-        result = obelisk.sql(sqlText);
+        result = obelisk.sql(sqlText, [], { target: values.target ?? "local" });
       } else {
         throw new MemoryError(`unknown obelisk action: ${action}`);
       }
@@ -549,6 +638,8 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
         input: deps.input ?? process.stdin,
         output: deps.output ?? process.stdout,
         now,
+        callSelectorApi: deps.callSelectorApi,
+        fetchImpl: deps.fetchImpl,
       });
     }
 

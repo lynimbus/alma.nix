@@ -807,11 +807,19 @@ export function compileHotMemoryMarkdown(
   parts.push(`已沉底归档：${archiveSummary}`);
   if (coldStats) {
     parts.push(
-      `冷层原文库：${coldStats.sessionCount} 个会话 / ${coldStats.messageCount} 条原始消息（通过 MCP 工具 memory_search / memory_context 或 CLI \`alma-memory search\` 按关键词与时间范围调取前后原话）。`,
+      `冷层原文库：${coldStats.sessionCount} 个会话 / ${coldStats.messageCount} 条原始消息（通过 MCP 工具 memory_search / memory_context 或 CLI \`alma-memory search\` 按关键词与时间范围调取相关性筛选摘要及前后原话）。`,
     );
+    if (coldStats.externalObelisk?.available) {
+      const ext = coldStats.externalObelisk;
+      const extSources = (ext.sources ?? []).map((s) => `${s.source}(${s.messageCount})`).join(", ");
+      const srcNote = extSources ? `，来源：${extSources}` : "";
+      parts.push(
+        `外部 Obelisk 补充库：${ext.sessionCount} 个会话 / ${ext.messageCount} 条消息${srcNote}（冷层检索默认联合查询并做轻量相关性筛选摘要）。`,
+      );
+    }
   } else {
     parts.push(
-      "冷层原文库：可通过 MCP 工具 `memory_search` / `memory_context` 或 CLI `alma-memory search` 按关键词与时间范围调取前后原话。",
+      "冷层原文库：可通过 MCP 工具 `memory_search` / `memory_context` 或 CLI `alma-memory search` 按关键词与时间范围调取相关性筛选摘要及前后原话。",
     );
   }
   parts.push("</memory_archive_index>");

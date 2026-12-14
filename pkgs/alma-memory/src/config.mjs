@@ -57,6 +57,15 @@ export const DEFAULT_DISTILL_CONFIG = {
   maxInputChars: 24000,
 };
 
+export const DEFAULT_MCP_CONFIG = {
+  serverName: "alma-memory",
+  // Alma enforces an 8s hard timeout on MCP memory retrieval; keeping the LLM selector
+  // side-query capped at 5s guarantees heuristic fallback completes before Alma times out.
+  selectorTimeout: 5,
+  includeMemories: true,
+  almaApiUrl: "http://127.0.0.1:23001",
+};
+
 export function resolveXdgConfigHome() {
   return process.env.XDG_CONFIG_HOME
     ? path.resolve(expandUserPath(process.env.XDG_CONFIG_HOME))
@@ -260,6 +269,38 @@ export function resolveConfig(overrides = {}) {
       : {}),
   };
 
+  const fileMcp = fileCfg.mcp ?? {};
+  const overrideMcp = overrides.mcp ?? {};
+  const mcp = {
+    ...DEFAULT_MCP_CONFIG,
+    ...fileMcp,
+    ...overrideMcp,
+    serverName:
+      overrideMcp.serverName ??
+      process.env.ALMA_MEMORY_MCP_SERVER_NAME ??
+      fileMcp.serverName ??
+      DEFAULT_MCP_CONFIG.serverName,
+    selectorTimeout: Math.max(
+      1,
+      Number(
+        overrideMcp.selectorTimeout ??
+          process.env.ALMA_MEMORY_MCP_SELECTOR_TIMEOUT ??
+          fileMcp.selectorTimeout ??
+          DEFAULT_MCP_CONFIG.selectorTimeout,
+      ) || DEFAULT_MCP_CONFIG.selectorTimeout,
+    ),
+    includeMemories: Boolean(
+      overrideMcp.includeMemories ??
+        fileMcp.includeMemories ??
+        DEFAULT_MCP_CONFIG.includeMemories,
+    ),
+    almaApiUrl:
+      overrideMcp.almaApiUrl ??
+      process.env.ALMA_API_URL ??
+      fileMcp.almaApiUrl ??
+      DEFAULT_MCP_CONFIG.almaApiUrl,
+  };
+
   return {
     configPath,
     almaDir,
@@ -273,5 +314,6 @@ export function resolveConfig(overrides = {}) {
     hot,
     cold,
     distill,
+    mcp,
   };
 }

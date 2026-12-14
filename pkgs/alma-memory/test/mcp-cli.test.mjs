@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,7 +10,7 @@ import test from "node:test";
 import { main } from "../src/cli.mjs";
 import { ingestIntoColdArchive, withColdDb } from "../src/cold-store.mjs";
 import { resolveConfig } from "../src/config.mjs";
-import { startMcpServer } from "../src/mcp.mjs";
+import { handleMcpMessage, startMcpServer } from "../src/mcp.mjs";
 
 async function withTempEnv(fn) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "alma-mem-mcp-test-"));
@@ -429,5 +430,338 @@ test("MCP and CLI auto-federate external cold.obeliskDbPath with relevance selec
     assert.equal(cliCompile.code, 0, cliCompile.stderr);
     const compiledMd = fs.readFileSync(cfg.compiledMemoryPath, "utf8");
     assert.match(compiledMd, /外部 Obelisk 补充库/);
+  });
+});
+
+// Mirrors Alma 0.4.x native MCP memory parser (Node `Lbl`/`PHi`/`$bl` & Go `pickMemoryTool`/`parseMCPMemories`).
+function simulateAlmaPickMemoryTool(tools) {
+  return (
+    tools.find((t) => /memor(y|ies)[_-]?search|search[_-]?memor/i.test(t.name)) ??
+    tools.find((t) => /^(recall|recall_memories|retrieve_memories)$/i.test(t.name))
+  );
+}
+
+function simulateAlmaParseMcpMemories(toolResult) {
+  const extractArray = (obj) => {
+    if (Array.isArray(obj)) return obj;
+    if (obj && typeof obj === "object") {
+      for (const k of ["memories", "results", "items", "data"]) {
+        if (Array.isArray(obj[k])) return obj[k];
+      }
+    }
+    return null;
+  };
+  const text = (Array.isArray(toolResult?.content) ? toolResult.content : [])
+    .filter((c) => c?.type === "text" && typeof c.text === "string")
+    .map((c) => c.text)
+    .join("\n\n")
+    .trim();
+  let rows = extractArray(toolResult?.structuredContent);
+  if (!rows && /^[[{]/.test(text)) {
+    try {
+      rows = extractArray(JSON.parse(text));
+    } catch {
+      rows = null;
+    }
+  }
+  if (rows) {
+    const out = [];
+    rows.forEach((row, idx) => {
+      if (typeof row === "string" && row.trim()) {
+        out.push({ id: `mcp-${idx}`, content: row.trim() });
+        return;
+      }
+      if (!row || typeof row !== "object") return;
+      const content = ["content", "text", "memory", "body", "value"]
+        .map((k) => row[k])
+        .find((v) => typeof v === "string" && v.trim());
+      if (!content) return;
+      const id =
+        typeof row.id === "string" || typeof row.id === "number" ? String(row.id) : `mcp-${idx}`;
+      out.push({ id, content: content.trim() });
+    });
+    return out;
+  }
+  return text ? [{ id: "mcp-0", content: text }] : [];
+}
+
+test("Alma native MCP memory contract: tool discovery, natural-language queries, structured+cold memories, empty-hit safety, and timeout cap", async () => {
+  await withTempEnv(async ({ cfg }) => {
+    const cfgTight = resolveConfig({
+      ignoreConfigFile: true,
+      almaDir: cfg.almaDir,
+      stateDir: cfg.stateDir,
+      cold: { selector: { mode: "auto", timeout: 15 } },
+      mcp: { selectorTimeout: 4, includeMemories: true },
+    });
+
+    // 1. Verify Alma discovers `memory_search` with `query` and `limit` args.
+    const listResp = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      { cfg: cfgTight },
+    );
+    const picked = simulateAlmaPickMemoryTool(listResp.result.tools);
+    assert.ok(picked);
+    assert.equal(picked.name, "memory_search");
+    assert.ok("query" in picked.inputSchema.properties);
+    assert.ok("limit" in picked.inputSchema.properties);
+
+    // 2. Seed a hot decision via MCP `memory_upsert` (automatically synced to memories_fts).
+    await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "memory_upsert",
+          arguments: {
+            block: "decisions",
+            key: "mcp-transport",
+            content: "alma-memory 采用零依赖 stdio JSON-RPC 2.0 协议对接 Alma 原生 MCP 记忆来源。",
+            timestamp: "2026-12-10T08:00:00Z",
+          },
+        },
+      },
+      { cfg: cfgTight, now: () => new Date("2026-12-10T09:00:00Z") },
+    );
+
+    // 3. Natural-language Chinese user message (Alma sends the raw message directly as `query`).
+    let observedSelectorTimeout = null;
+    const nlResp = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "memory_search",
+          arguments: {
+            query: "帮我查一下之前关于冷热记忆和 JSON-RPC 对接 Alma 的讨论来着？",
+            limit: 5,
+          },
+        },
+      },
+      {
+        cfg: cfgTight,
+        now: () => new Date("2026-12-10T09:00:00Z"),
+        callSelectorApi: async (manifest, opts) => {
+          observedSelectorTimeout = opts.timeout;
+          throw new Error("simulated slow LLM fallback");
+        },
+      },
+    );
+
+    // Timeout cap must stay under Alma's 8s hard limit (capped to mcp.selectorTimeout = 4s).
+    assert.equal(observedSelectorTimeout, 4);
+    const parsedAlmaMemories = simulateAlmaParseMcpMemories(nlResp.result);
+    assert.ok(parsedAlmaMemories.length >= 2);
+    assert.ok(parsedAlmaMemories.some((m) => m.id === "hot:decisions:mcp-transport"));
+    assert.ok(parsedAlmaMemories.some((m) => m.id === "alma|s-mcp|mm1"));
+    assert.ok(parsedAlmaMemories.every((m) => !m.id.startsWith("mcp-")));
+    assert.ok(parsedAlmaMemories.every((m) => !m.content.startsWith("{")));
+
+    // 4. Zero-match query returns empty `memories: []` so Alma injects NOTHING (no raw JSON `mcp-0` leak!).
+    const noMatchResp = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "memory_search",
+          arguments: { query: "量子力学火星基地xyz999", limit: 5 },
+        },
+      },
+      { cfg: cfgTight },
+    );
+    assert.deepEqual(noMatchResp.result.structuredContent.memories, []);
+    assert.deepEqual(simulateAlmaParseMcpMemories(noMatchResp.result), []);
+
+    // 5. Pure conversational greeting or empty query returns empty `memories: []`.
+    const greetingResp = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "你好，谢谢！", limit: 5 } },
+      },
+      { cfg: cfgTight },
+    );
+    assert.deepEqual(simulateAlmaParseMcpMemories(greetingResp.result), []);
+
+    const blankResp = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "   ", limit: 5 } },
+      },
+      { cfg: cfgTight },
+    );
+    assert.deepEqual(simulateAlmaParseMcpMemories(blankResp.result), []);
+  });
+});
+
+test("CLI sync-alma non-destructively updates ~/.config/alma/mcp.json and optionally configures Alma settings.memory", async () => {
+  await withTempEnv(async ({ almaDir, stateDir }) => {
+    const mcpJsonPath = path.join(almaDir, "mcp.json");
+    fs.writeFileSync(
+      mcpJsonPath,
+      JSON.stringify(
+        {
+          mcpServers: {
+            "alma-memory": {
+              command: "/nix/store/old-stale-hash-alma-memory/bin/alma-memory-mcp",
+              args: [],
+              env: { DO_NOT_TRACK: "1" },
+            },
+            agx: {
+              command: "/home/user/.local/bin/agx",
+              args: ["mcp-serve"],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    let liveSettings = {
+      general: { theme: "dark" },
+      memory: {
+        embeddingModel: "__local__:multilingual-e5-small",
+        autoSummarize: true,
+        autoRetrieve: false,
+        source: "builtin",
+      },
+    };
+    let putCount = 0;
+
+    const server = http.createServer((req, res) => {
+      if (req.url === "/api/settings" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(liveSettings));
+        return;
+      }
+      if (req.url === "/api/settings" && req.method === "PUT") {
+        let body = "";
+        req.on("data", (c) => {
+          body += c;
+        });
+        req.on("end", () => {
+          liveSettings = JSON.parse(body);
+          putCount += 1;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(liveSettings));
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const apiUrl = `http://127.0.0.1:${server.address().port}`;
+      const run = async (args) => {
+        const out = [];
+        const err = [];
+        const code = await main(
+          ["--ignore-config-file", "--alma-dir", almaDir, "--state-dir", stateDir, ...args],
+          {
+            log: (l) => out.push(l),
+            errorLog: (l) => err.push(l),
+          },
+        );
+        return { code, stdout: out.join("\n"), stderr: err.join("\n") };
+      };
+
+      // 1. Dry-run previews changes without mutating mcp.json or calling PUT.
+      const dryRes = await run([
+        "sync-alma",
+        "--command",
+        "/nix/store/new-hash-alma-memory/bin/alma-memory-mcp",
+        "--configure-alma-memory",
+        "--max-retrieved",
+        "7",
+        "--alma-api-url",
+        apiUrl,
+        "--dry-run",
+        "--json",
+      ]);
+      assert.equal(dryRes.code, 0, dryRes.stderr);
+      const dryData = JSON.parse(dryRes.stdout);
+      assert.equal(dryData.mcpJson.changed, true);
+      assert.equal(dryData.almaSettings.changed, true);
+      assert.equal(putCount, 0);
+      assert.match(fs.readFileSync(mcpJsonPath, "utf8"), /old-stale-hash/);
+
+      // 2. Apply updates mcp.json (preserving agx & DO_NOT_TRACK) + updates Alma memory settings.
+      const applyRes = await run([
+        "sync-alma",
+        "--command",
+        "/nix/store/new-hash-alma-memory/bin/alma-memory-mcp",
+        "--configure-alma-memory",
+        "--max-retrieved",
+        "7",
+        "--alma-api-url",
+        apiUrl,
+        "--json",
+      ]);
+      assert.equal(applyRes.code, 0, applyRes.stderr);
+      const applyData = JSON.parse(applyRes.stdout);
+      assert.equal(applyData.mcpJson.changed, true);
+      assert.equal(applyData.almaSettings.changed, true);
+      assert.equal(putCount, 1);
+
+      const updatedMcp = JSON.parse(fs.readFileSync(mcpJsonPath, "utf8"));
+      assert.equal(
+        updatedMcp.mcpServers["alma-memory"].command,
+        "/nix/store/new-hash-alma-memory/bin/alma-memory-mcp",
+      );
+      assert.deepEqual(updatedMcp.mcpServers["alma-memory"].env, { DO_NOT_TRACK: "1" });
+      assert.deepEqual(updatedMcp.mcpServers.agx, {
+        command: "/home/user/.local/bin/agx",
+        args: ["mcp-serve"],
+      });
+
+      assert.equal(liveSettings.general.theme, "dark");
+      assert.equal(liveSettings.memory.enabled, true);
+      assert.equal(liveSettings.memory.source, "mcp");
+      assert.equal(liveSettings.memory.mcpServer, "alma-memory");
+      assert.equal(liveSettings.memory.autoRetrieve, true);
+      assert.equal(liveSettings.memory.autoSummarize, false);
+      assert.equal(liveSettings.memory.maxRetrievedMemories, 7);
+      assert.equal(liveSettings.memory.embeddingModel, "__local__:multilingual-e5-small");
+
+      // 3. Re-running is idempotent (no redundant writes or PUT calls).
+      const secondRes = await run([
+        "sync-alma",
+        "--command",
+        "/nix/store/new-hash-alma-memory/bin/alma-memory-mcp",
+        "--configure-alma-memory",
+        "--max-retrieved",
+        "7",
+        "--alma-api-url",
+        apiUrl,
+        "--json",
+      ]);
+      assert.equal(secondRes.code, 0, secondRes.stderr);
+      const secondData = JSON.parse(secondRes.stdout);
+      assert.equal(secondData.mcpJson.changed, false);
+      assert.equal(secondData.almaSettings.changed, false);
+      assert.equal(putCount, 1);
+
+      // 4. `status` reports MCP registration details.
+      const statusRes = await run(["status"]);
+      assert.equal(statusRes.code, 0, statusRes.stderr);
+      const statusData = JSON.parse(statusRes.stdout);
+      assert.equal(statusData.mcp.registration.registered, true);
+      assert.equal(
+        statusData.mcp.registration.command,
+        "/nix/store/new-hash-alma-memory/bin/alma-memory-mcp",
+      );
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 });

@@ -15,6 +15,21 @@ let
 
   quoteSystemdArgs = lib.concatMapStringsSep " " (arg: ''"${lib.escape [ "\\" "\"" ] arg}"'');
 
+  mkDagAfter =
+    after: data:
+    if lib ? hm && lib.hm ? dag && lib.hm.dag ? entryAfter then
+      lib.hm.dag.entryAfter after data
+    else
+      {
+        inherit after data;
+      };
+
+  mcpCommand =
+    if cfg.memory.mcp.command != null then
+      cfg.memory.mcp.command
+    else
+      "${cfg.memory.package}/bin/alma-memory-mcp";
+
   memoryConfigJson = builtins.toJSON (
     lib.filterAttrs (_: v: v != null) {
       inherit (cfg.memory)
@@ -68,6 +83,14 @@ let
           retries
           ;
       };
+      mcp = {
+        inherit (cfg.memory.mcp)
+          serverName
+          selectorTimeout
+          includeMemories
+          almaApiUrl
+          ;
+      };
     }
   );
 
@@ -79,12 +102,46 @@ let
 
   mcpServerConfigJson = builtins.toJSON {
     mcpServers = {
-      alma-memory = {
-        command = "${cfg.memory.package}/bin/alma-memory-mcp";
+      ${cfg.memory.mcp.serverName} = {
+        command = mcpCommand;
         args = [ ];
       };
     };
   };
+
+  almaMemorySettingsJson = builtins.toJSON {
+    memory = {
+      enabled = true;
+      source = "mcp";
+      mcpServer = cfg.memory.mcp.serverName;
+      autoRetrieve = cfg.memory.mcp.configureAlmaMemory.autoRetrieve;
+      autoSummarize = false;
+      maxRetrievedMemories = cfg.memory.mcp.configureAlmaMemory.maxRetrievedMemories;
+    };
+  };
+
+  syncAlmaArgs = [
+    "sync-alma"
+    "--server-name"
+    cfg.memory.mcp.serverName
+    "--command"
+    mcpCommand
+    "--alma-api-url"
+    cfg.memory.mcp.almaApiUrl
+  ]
+  ++ lib.optionals (cfg.memory.almaDir != null) [
+    "--alma-dir"
+    cfg.memory.almaDir
+  ]
+  ++ lib.optional (!cfg.memory.mcp.syncAlmaMcpJson) "--no-mcp-json"
+  ++ lib.optionals cfg.memory.mcp.configureAlmaMemory.enable (
+    [
+      "--configure-alma-memory"
+      "--max-retrieved"
+      (toString cfg.memory.mcp.configureAlmaMemory.maxRetrievedMemories)
+    ]
+    ++ lib.optional (!cfg.memory.mcp.configureAlmaMemory.autoRetrieve) "--no-auto-retrieve"
+  );
 in
 {
   options.programs.alma = {
@@ -405,7 +462,63 @@ in
         enable = lib.mkOption {
           type = lib.types.bool;
           default = true;
-          description = "Whether to emit the declarative MCP server definition snippet at ~/.config/alma-memory/mcp-server.json.";
+          description = "Whether to emit the declarative MCP server snippet (~/.config/alma-memory/mcp-server.json) and Alma memory settings snippet (~/.config/alma-memory/alma-memory-settings.json).";
+        };
+
+        serverName = lib.mkOption {
+          type = lib.types.str;
+          default = "alma-memory";
+          description = "MCP server name matching Alma's `settings.memory.mcpServer` and `~/.config/alma/mcp.json`.";
+        };
+
+        command = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional override for the MCP executable command (defaults to `<alma-memory>/bin/alma-memory-mcp`; set to `\"alma-memory-mcp\"` to resolve via PATH).";
+        };
+
+        selectorTimeout = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = 5;
+          description = "HTTP timeout cap in seconds for the LLM selector inside MCP `memory_search`, kept under Alma's 8-second MCP memory retrieval timeout so `auto` mode degrades cleanly to heuristic.";
+        };
+
+        includeMemories = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Whether MCP `memory_search` also includes matching structured memories (hot/archive/obelisk) in the returned `memories` list alongside cold conversation hits.";
+        };
+
+        almaApiUrl = lib.mkOption {
+          type = lib.types.str;
+          default = "http://127.0.0.1:23001";
+          description = "Local Alma HTTP API base URL used by `alma-memory sync-alma`.";
+        };
+
+        syncAlmaMcpJson = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Whether to non-destructively register/update `mcpServers.<serverName>` in `~/.config/alma/mcp.json` on Home Manager activation (preserving all other MCP servers and env vars to prevent Nix store-path drift).";
+        };
+
+        configureAlmaMemory = {
+          enable = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = "Whether to also configure Alma's `settings.memory` (`source = \"mcp\"`, `mcpServer = <serverName>`, `autoRetrieve`, `autoSummarize = false`) via Alma's local HTTP API during activation when Alma is running.";
+          };
+
+          autoRetrieve = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            description = "Value written to Alma's `settings.memory.autoRetrieve` when `configureAlmaMemory.enable` is true (and in the emitted `alma-memory-settings.json` snippet).";
+          };
+
+          maxRetrievedMemories = lib.mkOption {
+            type = lib.types.ints.between 1 20;
+            default = 5;
+            description = "Value written to Alma's `settings.memory.maxRetrievedMemories` (1-20) when `configureAlmaMemory.enable` is true.";
+          };
         };
       };
     };
@@ -474,6 +587,26 @@ in
       xdg.configFile."alma-memory/mcp-server.json" = lib.mkIf cfg.memory.mcp.enable {
         text = mcpServerConfigJson;
       };
+
+      xdg.configFile."alma-memory/alma-memory-settings.json" = lib.mkIf cfg.memory.mcp.enable {
+        text = almaMemorySettingsJson;
+      };
+
+      home.activation.almaMemorySyncAlma =
+        lib.mkIf
+          (
+            cfg.memory.mcp.enable
+            && (cfg.memory.mcp.syncAlmaMcpJson || cfg.memory.mcp.configureAlmaMemory.enable)
+          )
+          (
+            mkDagAfter [ "writeBoundary" ] ''
+              if [ -n "''${DRY_RUN:-}" ]; then
+                ${lib.escapeShellArg "${cfg.memory.package}/bin/alma-memory"} ${lib.escapeShellArgs syncAlmaArgs} --dry-run
+              else
+                ${lib.escapeShellArg "${cfg.memory.package}/bin/alma-memory"} ${lib.escapeShellArgs syncAlmaArgs}
+              fi
+            ''
+          );
 
       systemd.user.services.alma-memory-sync =
         lib.mkIf (cfg.memory.distill.enable && pkgs.stdenv.hostPlatform.isLinux)

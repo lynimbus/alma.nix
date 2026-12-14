@@ -128,6 +128,10 @@
                       type = lib.types.listOf lib.types.package;
                       default = [ ];
                     };
+                    home.activation = lib.mkOption {
+                      type = lib.types.attrsOf lib.types.anything;
+                      default = { };
+                    };
                     xdg.configFile = lib.mkOption {
                       type = lib.types.attrsOf lib.types.anything;
                       default = { };
@@ -187,8 +191,15 @@
             assert lib.hasInfix "obelisk.sqlite" hmEval.config.xdg.configFile."alma-memory/config.json".text;
             assert lib.hasInfix ''"selector"'' hmEval.config.xdg.configFile."alma-memory/config.json".text;
             assert lib.hasInfix ''"maxSelected":5'' hmEval.config.xdg.configFile."alma-memory/config.json".text;
+            assert lib.hasInfix ''"selectorTimeout":5''
+              hmEval.config.xdg.configFile."alma-memory/config.json".text;
             assert lib.hasInfix "alma-memory-mcp"
               hmEval.config.xdg.configFile."alma-memory/mcp-server.json".text;
+            assert lib.hasInfix ''"source":"mcp"''
+              hmEval.config.xdg.configFile."alma-memory/alma-memory-settings.json".text;
+            assert lib.hasInfix ''"mcpServer":"alma-memory"''
+              hmEval.config.xdg.configFile."alma-memory/alma-memory-settings.json".text;
+            assert lib.hasInfix "sync-alma" hmEval.config.home.activation.almaMemorySyncAlma.data;
             assert
               (system != "x86_64-linux")
               || (lib.hasInfix "Exec=alma-desktop --mygo-opened-at-login"

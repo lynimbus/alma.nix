@@ -498,6 +498,211 @@ export function migrateLegacyMemory(
   );
 }
 
+function inspectAlmaMcpRegistration(almaDir, serverName) {
+  const mcpJsonPath = path.join(almaDir, "mcp.json");
+  if (!fs.existsSync(mcpJsonPath)) {
+    return { mcpJsonPath, registered: false, command: null, args: null };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(mcpJsonPath, "utf8"));
+    const entry = parsed?.mcpServers?.[serverName];
+    if (!entry || typeof entry !== "object") {
+      return { mcpJsonPath, registered: false, command: null, args: null };
+    }
+    return {
+      mcpJsonPath,
+      registered: true,
+      command: typeof entry.command === "string" ? entry.command : null,
+      args: Array.isArray(entry.args) ? entry.args : [],
+    };
+  } catch (err) {
+    return {
+      mcpJsonPath,
+      registered: false,
+      command: null,
+      args: null,
+      error: err?.message || String(err),
+    };
+  }
+}
+
+/**
+ * Safely and idempotently synchronize `alma-memory` with Alma's native MCP memory source:
+ *   1. Upserts `mcpServers[serverName]` inside `<almaDir>/mcp.json` while preserving all
+ *      other user-installed MCP servers and existing env vars on the entry.
+ *   2. Optionally updates Alma's `settings.memory` (`source = "mcp"`, `mcpServer = serverName`,
+ *      `autoRetrieve`, `autoSummarize = false`, `maxRetrievedMemories`) via Alma's local HTTP API
+ *      when Alma is running (skips cleanly if Alma is offline).
+ */
+export async function syncAlmaIntegration(
+  cfg,
+  {
+    serverName = cfg.mcp?.serverName || "alma-memory",
+    command = "alma-memory-mcp",
+    args = [],
+    env = null,
+    syncMcpJson = true,
+    configureSettings = false,
+    autoRetrieve = true,
+    maxRetrievedMemories = 5,
+    almaApiUrl = cfg.mcp?.almaApiUrl || "http://127.0.0.1:23001",
+    dryRun = false,
+    fetchImpl = fetch,
+  } = {},
+) {
+  const cleanName = String(serverName || "alma-memory").trim();
+  if (!cleanName) {
+    throw new MemoryError("MCP serverName cannot be empty");
+  }
+  const cleanCommand = String(command || "").trim();
+  if (!cleanCommand) {
+    throw new MemoryError("MCP server command cannot be empty");
+  }
+  const cleanArgs = Array.isArray(args) ? args.map(String) : [];
+
+  const result = {
+    serverName: cleanName,
+    dryRun: Boolean(dryRun),
+    mcpJson: { skipped: !syncMcpJson, changed: false, path: path.join(cfg.almaDir, "mcp.json") },
+    almaSettings: { skipped: !configureSettings, changed: false, apiUrl: almaApiUrl },
+  };
+
+  if (syncMcpJson) {
+    const mcpJsonPath = path.join(cfg.almaDir, "mcp.json");
+    let doc = { mcpServers: {} };
+    if (fs.existsSync(mcpJsonPath)) {
+      const raw = fs.readFileSync(mcpJsonPath, "utf8").trim();
+      if (raw) {
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch (err) {
+          throw new MemoryError(`invalid JSON in ${mcpJsonPath}: ${err.message}`, { cause: err });
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new MemoryError(`expected top-level JSON object in ${mcpJsonPath}`);
+        }
+        doc = { ...parsed };
+      }
+    }
+    const existingServers =
+      doc.mcpServers && typeof doc.mcpServers === "object" && !Array.isArray(doc.mcpServers)
+        ? { ...doc.mcpServers }
+        : {};
+    const prevEntry =
+      existingServers[cleanName] && typeof existingServers[cleanName] === "object"
+        ? existingServers[cleanName]
+        : null;
+
+    const mergedEnv = {
+      ...(prevEntry?.env && typeof prevEntry.env === "object" ? prevEntry.env : {}),
+      ...(env && typeof env === "object" ? env : {}),
+    };
+    const nextEntry = {
+      ...(prevEntry ?? {}),
+      command: cleanCommand,
+      args: cleanArgs,
+    };
+    if (Object.keys(mergedEnv).length > 0) {
+      nextEntry.env = mergedEnv;
+    } else {
+      delete nextEntry.env;
+    }
+
+    existingServers[cleanName] = nextEntry;
+    doc.mcpServers = existingServers;
+
+    const nextText = `${JSON.stringify(doc, null, 2)}\n`;
+    const prevText = fs.existsSync(mcpJsonPath) ? fs.readFileSync(mcpJsonPath, "utf8") : null;
+    const changed = prevText === null || JSON.stringify(prevEntry) !== JSON.stringify(nextEntry);
+
+    if (changed && !dryRun) {
+      atomicWriteText(mcpJsonPath, nextText);
+    }
+    result.mcpJson = {
+      skipped: false,
+      changed,
+      path: mcpJsonPath,
+      entry: nextEntry,
+    };
+  }
+
+  if (configureSettings) {
+    const baseUrl = String(almaApiUrl || "http://127.0.0.1:23001").replace(/\/+$/, "");
+    const settingsUrl = `${baseUrl}/api/settings`;
+    const clampedMax = Math.max(1, Math.min(20, Number(maxRetrievedMemories) || 5));
+
+    try {
+      const getResp = await fetchImpl(settingsUrl, {
+        method: "GET",
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!getResp.ok) {
+        result.almaSettings = {
+          skipped: true,
+          changed: false,
+          apiUrl: settingsUrl,
+          reason: `GET ${settingsUrl} returned HTTP ${getResp.status}`,
+        };
+        return result;
+      }
+      const currentSettings = await getResp.json();
+      const prevMemory =
+        currentSettings?.memory && typeof currentSettings.memory === "object"
+          ? currentSettings.memory
+          : {};
+      const desiredMemory = {
+        ...prevMemory,
+        enabled: true,
+        source: "mcp",
+        mcpServer: cleanName,
+        autoRetrieve: Boolean(autoRetrieve),
+        autoSummarize: false,
+        maxRetrievedMemories: clampedMax,
+      };
+
+      const changed =
+        prevMemory.enabled !== desiredMemory.enabled ||
+        prevMemory.source !== desiredMemory.source ||
+        prevMemory.mcpServer !== desiredMemory.mcpServer ||
+        prevMemory.autoRetrieve !== desiredMemory.autoRetrieve ||
+        prevMemory.autoSummarize !== desiredMemory.autoSummarize ||
+        prevMemory.maxRetrievedMemories !== desiredMemory.maxRetrievedMemories;
+
+      if (changed && !dryRun) {
+        const putResp = await fetchImpl(settingsUrl, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...currentSettings, memory: desiredMemory }),
+          signal: AbortSignal.timeout(3000),
+        });
+        if (!putResp.ok) {
+          throw new MemoryError(`PUT ${settingsUrl} failed with HTTP ${putResp.status}`);
+        }
+      }
+
+      result.almaSettings = {
+        skipped: false,
+        changed,
+        apiUrl: settingsUrl,
+        memory: desiredMemory,
+      };
+    } catch (err) {
+      if (err instanceof MemoryError) {
+        throw err;
+      }
+      result.almaSettings = {
+        skipped: true,
+        changed: false,
+        apiUrl: settingsUrl,
+        reason: `Alma API unreachable: ${err?.message || String(err)}`,
+      };
+    }
+  }
+
+  return result;
+}
+
 export function getMemoryStatus(cfg) {
   const hotState = loadHotState(cfg.memoryDir, cfg.hot);
   const state = loadStateFile(cfg.statePath);
@@ -538,6 +743,7 @@ export function getMemoryStatus(cfg) {
           : null,
       };
 
+  const serverName = cfg.mcp?.serverName || "alma-memory";
   return {
     paths: {
       almaDir: cfg.almaDir,
@@ -556,6 +762,13 @@ export function getMemoryStatus(cfg) {
       recentCommits: getMemoryHistory(cfg.memoryDir, { limit: 5 }),
     },
     cold: coldOverview,
+    mcp: {
+      serverName,
+      selectorTimeout: cfg.mcp?.selectorTimeout ?? 5,
+      includeMemories: cfg.mcp?.includeMemories ?? true,
+      almaApiUrl: cfg.mcp?.almaApiUrl ?? "http://127.0.0.1:23001",
+      registration: inspectAlmaMcpRegistration(cfg.almaDir, serverName),
+    },
     cursors: {
       archive: state.archive_cursor,
       distill: state.distill_cursor,

@@ -18,7 +18,7 @@
 
 import { DEFAULT_API_URL, DEFAULT_COLD_SELECTOR_CONFIG, DEFAULT_MODEL } from "./config.mjs";
 import { MemoryError, MemoryValidationError } from "./errors.mjs";
-import { sanitizeSingleLine } from "./utils.mjs";
+import { extractSalientQueryTerms, QUERY_STOPWORDS, sanitizeSingleLine } from "./utils.mjs";
 
 export const COLD_MEMORY_SELECTOR_SYSTEM_PROMPT = `你是一个冷层记忆相关性筛选器（参考 Claude Code memorySelector 思路）。
 你会收到用户的检索查询（以及可选的当前任务上下文）和一组冷层候选对话的轻量清单（包含 id、来源、会话标题、时间、角色与简短片段）。
@@ -44,66 +44,7 @@ export const COLD_MEMORY_SELECTOR_SYSTEM_PROMPT = `你是一个冷层记忆相�
 
 const CJK_RUN_RE = /[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]+/g;
 const LATIN_TOKEN_RE = /[a-z0-9][a-z0-9._:/+-]*/gi;
-
-const STOPWORDS = new Set([
-  "the",
-  "and",
-  "for",
-  "with",
-  "from",
-  "that",
-  "this",
-  "what",
-  "when",
-  "where",
-  "which",
-  "about",
-  "into",
-  "have",
-  "has",
-  "were",
-  "been",
-  "are",
-  "was",
-  "not",
-  "but",
-  "can",
-  "how",
-  "why",
-  "的",
-  "了",
-  "在",
-  "是",
-  "我",
-  "有",
-  "和",
-  "就",
-  "不",
-  "人",
-  "都",
-  "一",
-  "一个",
-  "上",
-  "也",
-  "很",
-  "到",
-  "说",
-  "要",
-  "去",
-  "你",
-  "会",
-  "着",
-  "没有",
-  "看",
-  "好",
-  "自己",
-  "这",
-  "那",
-  "吗",
-  "呢",
-  "啊",
-  "吧",
-]);
+const STOPWORDS = QUERY_STOPWORDS;
 
 export function buildCandidateId(hit) {
   return `${hit.source}|${hit.session_id}|${hit.match?.message_id ?? "unknown"}`;
@@ -163,6 +104,10 @@ export function extractQueryTerms(query = "", contextHint = "") {
     termSet.add(clean);
   };
 
+  for (const t of extractSalientQueryTerms(combined, { maxTerms: 24 })) {
+    addTerm(t);
+  }
+
   for (const m of combined.match(LATIN_TOKEN_RE) ?? []) {
     if (m.length >= 2) {
       addTerm(m);
@@ -175,16 +120,19 @@ export function extractQueryTerms(query = "", contextHint = "") {
     }
   }
 
-  for (const run of combined.match(CJK_RUN_RE) ?? []) {
-    if (run.length <= 4) {
-      addTerm(run);
-    }
-    if (run.length >= 2) {
-      for (let i = 0; i < run.length - 1; i += 1) {
-        addTerm(run.slice(i, i + 2));
+  // Fallback for very short CJK queries if salient extraction filtered everything out.
+  if (termSet.size === 0) {
+    for (const run of combined.match(CJK_RUN_RE) ?? []) {
+      if (run.length <= 4) {
+        addTerm(run);
       }
-    } else if (run.length === 1) {
-      addTerm(run);
+      if (run.length >= 2) {
+        for (let i = 0; i < run.length - 1; i += 1) {
+          addTerm(run.slice(i, i + 2));
+        }
+      } else if (run.length === 1) {
+        addTerm(run);
+      }
     }
   }
 
@@ -333,6 +281,133 @@ function formatResultHits(selectedEntries, { summaryOnly = false } = {}) {
   });
 }
 
+/**
+ * Format a selected cold hit as an Alma-native MCP memory item (`{ id, content, ... }`).
+ * Alma's native MCP memory parser reads `structuredContent.memories` and expects concise
+ * `{ id, content }` objects ready for direct prompt injection.
+ */
+export function formatColdHitAsMemory(hit, selection = null) {
+  const id = buildCandidateId(hit);
+  const date = shortDate(hit.match?.created_at) || "unknown-date";
+  const rawTitle = sanitizeSingleLine(hit.session_title || "(untitled)");
+  const title = rawTitle.length > 60 ? `${rawTitle.slice(0, 57).trimEnd()}...` : rawTitle;
+  const body = sanitizeSingleLine(selection?.summary || hit.match?.content || "");
+  const clippedBody = body.length > 320 ? `${body.slice(0, 317).trimEnd()}...` : body;
+  const anchor = `session=${hit.session_id}, msg=${hit.match?.message_id ?? "unknown"}`;
+  return {
+    id,
+    content: `[cold/${hit.source} | ${date} | ${title}] ${clippedBody} (${anchor})`,
+    tier: "cold",
+    source: hit.source,
+    session_id: hit.session_id,
+    session_title: hit.session_title || "(untitled)",
+    message_id: hit.match?.message_id ?? "",
+    timestamp: hit.match?.created_at ?? "",
+    score: selection?.score ?? null,
+    ...(selection?.reason ? { reason: selection.reason } : {}),
+  };
+}
+
+/**
+ * Format a structured memory row (hot / archive / external obelisk) as an Alma-native
+ * MCP memory item (`{ id, content, ... }`).
+ */
+export function formatStructuredMemoryItem(mem, score = null) {
+  const tier = mem.tier || "hot";
+  const block = mem.block || "memory";
+  const date = shortDate(mem.observed_at) || "unknown-date";
+  const key = sanitizeSingleLine(mem.key || mem.id || "");
+  const body = sanitizeSingleLine(mem.content || "");
+  const clippedBody = body.length > 320 ? `${body.slice(0, 317).trimEnd()}...` : body;
+  const retiredNote =
+    mem.retired_at || mem.reason
+      ? ` [retired${mem.retired_at ? ` ${shortDate(mem.retired_at) || mem.retired_at}` : ""}${mem.reason ? `: ${sanitizeSingleLine(mem.reason)}` : ""}]`
+      : "";
+  return {
+    id: String(mem.id),
+    content: `[${tier}/${block} | ${date}${key ? ` | ${key}` : ""}] ${clippedBody}${retiredNote}`,
+    tier,
+    block,
+    key,
+    source: mem.source || "alma-memory",
+    timestamp: mem.observed_at || "",
+    score,
+  };
+}
+
+/**
+ * Score and filter structured memories (hot / archive / obelisk) against a query
+ * so only genuinely relevant curated memories enter Alma's `memories` array.
+ */
+export function selectRelevantStructuredMemories(
+  structuredMemories,
+  { query = "", contextHint = "", minScore = DEFAULT_COLD_SELECTOR_CONFIG.minScore, maxItems = 5 } = {},
+) {
+  if (!Array.isArray(structuredMemories) || structuredMemories.length === 0) {
+    return [];
+  }
+  const { phrases, terms } = extractQueryTerms(query, contextHint);
+  const hasSignal = phrases.length > 0 || terms.length > 0;
+  if (!hasSignal) {
+    return [];
+  }
+  const safeMin = Math.max(0, Math.min(1, Number(minScore ?? 0.15)));
+  const safeMax = Math.max(1, Math.min(50, Number(maxItems) || 5));
+  const denom = Math.max(1, Math.min(terms.length, 4));
+
+  const scored = [];
+  for (const mem of structuredMemories) {
+    const contentLower = String(mem.content || "").toLowerCase();
+    const keyLower = String(mem.key || "").toLowerCase();
+    const blockLower = String(mem.block || "").toLowerCase();
+
+    let matches = 0;
+    let keyHit = false;
+    for (const term of terms) {
+      const inContent = contentLower.includes(term);
+      const inKey = keyLower.includes(term) || blockLower.includes(term);
+      if (inContent || inKey) {
+        matches += 1;
+        if (inKey) keyHit = true;
+      }
+    }
+
+    let phraseHit = false;
+    for (const phrase of phrases) {
+      if (contentLower.includes(phrase) || keyLower.includes(phrase)) {
+        phraseHit = true;
+        break;
+      }
+    }
+
+    if (matches === 0 && !phraseHit) {
+      continue;
+    }
+
+    let score = Math.min(1, matches / denom) * 0.72;
+    if (phraseHit) score += 0.18;
+    if (keyHit) score += 0.1;
+    if (mem.tier === "hot") score += 0.04;
+
+    const rounded = Math.round(Math.min(1, Math.max(0, score)) * 100) / 100;
+    if (rounded < safeMin) {
+      continue;
+    }
+    scored.push({
+      item: formatStructuredMemoryItem(mem, rounded),
+      score: rounded,
+      tsMs: toTimestampMs(mem.observed_at) ?? 0,
+    });
+  }
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return b.tsMs - a.tsMs;
+  });
+
+  return scored.slice(0, safeMax).map((s) => s.item);
+}
+
 function buildSelectorPayload({
   enabled,
   mode,
@@ -432,9 +507,9 @@ export function selectColdHitsHeuristic(
         }
       }
 
-      const denom = Math.max(1, terms.length);
-      const directCoverage = contentMatches / denom;
-      const contextCoverage = contextMatches / denom;
+      const denom = Math.max(1, Math.min(terms.length, 4));
+      const directCoverage = Math.min(1, contentMatches / denom);
+      const contextCoverage = Math.min(1, contextMatches / denom);
 
       for (const phrase of phrases) {
         if (contentLower.includes(phrase) || titleLower.includes(phrase)) {
@@ -530,6 +605,7 @@ export function selectColdHitsHeuristic(
   }
 
   const outHits = formatResultHits(selectedEntries, { summaryOnly });
+  const memories = selectedEntries.map(({ hit, selection }) => formatColdHitAsMemory(hit, selection));
   const sources = countSourceDistribution(outHits);
   const overview = buildCompactOverviewText(selectedEntries, {
     candidateCount: manifest.length,
@@ -538,6 +614,7 @@ export function selectColdHitsHeuristic(
   });
 
   return {
+    memories,
     count: outHits.length,
     total_candidates: manifest.length,
     summary: overview,
@@ -771,6 +848,7 @@ export async function selectRelevantColdHits(
       },
     }));
     const outHits = formatResultHits(kept, { summaryOnly });
+    const memories = kept.map(({ hit, selection }) => formatColdHitAsMemory(hit, selection));
     const sources = countSourceDistribution(outHits);
     const overview =
       outHits.length === 0
@@ -779,6 +857,7 @@ export async function selectRelevantColdHits(
             .map(([k, v]) => `${k}:${v}`)
             .join(", ")}）。`;
     return {
+      memories,
       count: outHits.length,
       total_candidates: manifest.length,
       summary: overview,
@@ -859,6 +938,7 @@ export async function selectRelevantColdHits(
     });
 
     const outHits = formatResultHits(selectedEntries, { summaryOnly });
+    const memories = selectedEntries.map(({ hit, selection }) => formatColdHitAsMemory(hit, selection));
     const sources = countSourceDistribution(outHits);
     const overview =
       llmResult.overview ||
@@ -869,6 +949,7 @@ export async function selectRelevantColdHits(
       });
 
     return {
+      memories,
       count: outHits.length,
       total_candidates: trimmedManifest.length,
       summary: overview,
@@ -913,11 +994,35 @@ export async function searchColdWithSelector(obeliskApi, query, cfg, opts = {}) 
   const enabled = opts.select !== undefined ? Boolean(opts.select) : Boolean(selCfg.enabled);
   const mode = opts.selectorMode ?? selCfg.mode ?? DEFAULT_COLD_SELECTOR_CONFIG.mode;
   const maxSelected = opts.maxSelected ?? opts.limit ?? selCfg.maxSelected ?? 5;
+  const effectiveMaxSelected = !enabled || mode === "off" ? (opts.limit ?? 10) : maxSelected;
   const maxCandidates = Math.max(
     maxSelected,
     opts.maxCandidates ?? selCfg.maxCandidates ?? DEFAULT_COLD_SELECTOR_CONFIG.maxCandidates,
   );
   const fetchLimit = !enabled || mode === "off" ? (opts.limit ?? 10) : maxCandidates;
+  const trimmedQuery = String(query ?? "").trim();
+  const hasExplicitFilter = Boolean(
+    opts.since || opts.until || opts.sessionId || opts.role || opts.source,
+  );
+
+  if (opts.requireQueryOrFilter && !trimmedQuery && !hasExplicitFilter) {
+    return {
+      memories: [],
+      count: 0,
+      total_candidates: 0,
+      summary: "未提供检索关键词或筛选条件。",
+      selector: buildSelectorPayload({
+        enabled: enabled && mode !== "off",
+        mode: !enabled || mode === "off" ? "off" : mode,
+        candidateCount: 0,
+        excludedCount: 0,
+        selectedEntries: [],
+        overview: "未提供检索关键词或筛选条件。",
+        sources: {},
+      }),
+      hits: [],
+    };
+  }
 
   const rawHits = obeliskApi.search(query ?? "", {
     since: opts.since,
@@ -932,13 +1037,14 @@ export async function searchColdWithSelector(obeliskApi, query, cfg, opts = {}) 
     rawFts: Boolean(opts.rawFts),
   });
 
-  return await selectRelevantColdHits(rawHits, {
+  const effectiveTimeout = opts.selectorTimeout ?? selCfg.timeout ?? DEFAULT_COLD_SELECTOR_CONFIG.timeout;
+  const result = await selectRelevantColdHits(rawHits, {
     query: query ?? "",
     contextHint: opts.contextHint ?? "",
     enabled,
     mode,
     maxCandidates,
-    maxSelected: !enabled || mode === "off" ? (opts.limit ?? 10) : maxSelected,
+    maxSelected: effectiveMaxSelected,
     minScore: opts.minScore ?? selCfg.minScore ?? DEFAULT_COLD_SELECTOR_CONFIG.minScore,
     snippetChars: opts.snippetChars ?? selCfg.snippetChars ?? DEFAULT_COLD_SELECTOR_CONFIG.snippetChars,
     excludeMessageIds: opts.excludeMessageIds ?? [],
@@ -946,10 +1052,57 @@ export async function searchColdWithSelector(obeliskApi, query, cfg, opts = {}) 
     apiUrl: selCfg.apiUrl ?? cfg?.distill?.apiUrl ?? DEFAULT_API_URL,
     model: selCfg.model ?? cfg?.distill?.model ?? DEFAULT_MODEL,
     apiKey: selCfg.apiKey ?? cfg?.distill?.apiKey ?? null,
-    timeout: selCfg.timeout ?? DEFAULT_COLD_SELECTOR_CONFIG.timeout,
+    timeout: effectiveTimeout,
     strictLlm: Boolean(opts.strictLlm),
     callSelectorApi: opts.callSelectorApi,
     fetchImpl: opts.fetchImpl,
     now: opts.now,
   });
+
+  const shouldIncludeStructured =
+    Boolean(opts.includeMemories) &&
+    trimmedQuery.length > 0 &&
+    !opts.sessionId &&
+    !opts.role &&
+    !opts.since &&
+    !opts.until &&
+    !opts.source &&
+    typeof obeliskApi.memories === "function";
+
+  if (shouldIncludeStructured) {
+    const rawStructured = obeliskApi.memories({
+      query: trimmedQuery,
+      limit: Math.max(10, effectiveMaxSelected * 2),
+      includeObelisk: opts.includeObelisk,
+    });
+    const relevantStructured = selectRelevantStructuredMemories(rawStructured, {
+      query: trimmedQuery,
+      contextHint: opts.contextHint ?? "",
+      minScore: opts.minScore ?? selCfg.minScore ?? DEFAULT_COLD_SELECTOR_CONFIG.minScore,
+      maxItems: effectiveMaxSelected,
+    });
+    if (relevantStructured.length > 0) {
+      const seenIds = new Set();
+      const combined = [];
+      for (const item of relevantStructured) {
+        if (seenIds.has(item.id)) continue;
+        seenIds.add(item.id);
+        combined.push({ item, rankScore: (item.score ?? 0.5) + 0.05 });
+      }
+      for (const item of result.memories ?? []) {
+        if (seenIds.has(item.id)) continue;
+        seenIds.add(item.id);
+        combined.push({ item, rankScore: item.score ?? 0.5 });
+      }
+      combined.sort((a, b) => b.rankScore - a.rankScore);
+      result.memories = combined.slice(0, effectiveMaxSelected).map((entry) => entry.item);
+      if (result.hits.length === 0) {
+        result.summary = `命中 ${relevantStructured.length} 条结构化记忆：\n${relevantStructured
+          .map((m, idx) => `${idx + 1}. ${m.content}`)
+          .join("\n")}`;
+      }
+    }
+  }
+
+  return result;
 }

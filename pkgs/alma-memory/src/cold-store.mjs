@@ -13,7 +13,9 @@ import { withReadonlyDb } from "./db.mjs";
 import { MemoryError, MemoryValidationError } from "./errors.mjs";
 import { CORE_BLOCKS } from "./hot-store.mjs";
 import {
+  buildRelaxedFtsQuery,
   buildSafeFtsQuery,
+  extractSalientQueryTerms,
   parseStrictTimestamp,
   parseTimeBoundMs,
   segmentForFts,
@@ -572,6 +574,16 @@ export function searchColdArchive(
         cause: err,
       });
     }
+    if (matchedRows.length === 0 && !rawFts) {
+      const relaxedExpr = buildRelaxedFtsQuery(query || "", { segmentCjk: true });
+      if (relaxedExpr && relaxedExpr !== ftsExpr) {
+        try {
+          matchedRows = db.prepare(sql).all(relaxedExpr, ...params, safeLimit);
+        } catch {
+          matchedRows = [];
+        }
+      }
+    }
   } else {
     const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
     const sql = `
@@ -697,17 +709,25 @@ export function queryColdMemories(db, { tier = null, block = null, query = null,
   const ftsExpr = buildSafeFtsQuery(query || "");
   if (ftsExpr) {
     const extraWhere = where.length > 0 ? `AND ${where.join(" AND ")}` : "";
-    return db
-      .prepare(
-        `SELECT m.id, m.tier, m.block, m.key, m.content, m.observed_at, m.retired_at, m.reason, m.source, m.pinned
-         FROM memories_fts
-         JOIN memories m ON m.id = memories_fts.memory_id
-         WHERE memories_fts MATCH ?
-         ${extraWhere}
-         ORDER BY bm25(memories_fts) ASC, m.observed_at_ms DESC
-         LIMIT ?`,
-      )
-      .all(ftsExpr, ...params, safeLimit);
+    const memSql = `SELECT m.id, m.tier, m.block, m.key, m.content, m.observed_at, m.retired_at, m.reason, m.source, m.pinned
+       FROM memories_fts
+       JOIN memories m ON m.id = memories_fts.memory_id
+       WHERE memories_fts MATCH ?
+       ${extraWhere}
+       ORDER BY bm25(memories_fts) ASC, m.observed_at_ms DESC
+       LIMIT ?`;
+    let rows = db.prepare(memSql).all(ftsExpr, ...params, safeLimit);
+    if (rows.length === 0) {
+      const relaxedExpr = buildRelaxedFtsQuery(query || "", { segmentCjk: true });
+      if (relaxedExpr && relaxedExpr !== ftsExpr) {
+        try {
+          rows = db.prepare(memSql).all(relaxedExpr, ...params, safeLimit);
+        } catch {
+          rows = [];
+        }
+      }
+    }
+    return rows;
   }
 
   const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
@@ -1050,8 +1070,62 @@ export function searchExternalObeliskDb(
             ? `JOIN messages m ON m.uuid = messages_fts.uuid`
             : `JOIN messages m ON m.rowid = messages_fts.rowid`;
         const extraWhere = where.length > 0 ? `AND ${where.join(" AND ")}` : "";
+        const extFtsSql = `SELECT
+             m.rowid AS _rowid,
+             m.${schema.msgIdCol} AS message_id,
+             m.${schema.msgSessionCol} AS session_id,
+             ${roleExpr} AS role,
+             m.${schema.msgTextCol} AS content,
+             ${modelExpr} AS model,
+             ${tsExpr} AS created_at,
+             ${titleExpr} AS session_title,
+             ${sourceExpr} AS source,
+             ${projectExpr} AS project,
+             ${branchExpr} AS git_branch,
+             bm25(messages_fts) AS rank
+           FROM messages_fts
+           ${joinSql}
+           LEFT JOIN sessions s ON s.id = m.${schema.msgSessionCol}
+           WHERE messages_fts MATCH ?
+           ${extraWhere}
+           ORDER BY rank ASC, m.rowid DESC
+           LIMIT ?`;
         try {
-          candidateRows = db
+          candidateRows = db.prepare(extFtsSql).all(ftsMatchExpr, ...params, safeLimit * 4);
+        } catch {
+          candidateRows = [];
+        }
+        if (candidateRows.length === 0 && !rawFts) {
+          const relaxedExtFts = buildRelaxedFtsQuery(trimmedQuery, { segmentCjk: false });
+          if (relaxedExtFts && relaxedExtFts !== ftsMatchExpr) {
+            try {
+              candidateRows = db.prepare(extFtsSql).all(relaxedExtFts, ...params, safeLimit * 4);
+            } catch {
+              candidateRows = [];
+            }
+          }
+        }
+      }
+
+      if (candidateRows.length === 0) {
+        const runLike = (tokens, joinOp) => {
+          const likeWhere = [...where];
+          const likeParams = [...params];
+          if (tokens.length > 0) {
+            const clauses = [];
+            for (const token of tokens) {
+              if (schema.sessionTitleCol) {
+                clauses.push(`(m.${schema.msgTextCol} LIKE ? OR s.${schema.sessionTitleCol} LIKE ?)`);
+                likeParams.push(`%${token}%`, `%${token}%`);
+              } else {
+                clauses.push(`m.${schema.msgTextCol} LIKE ?`);
+                likeParams.push(`%${token}%`);
+              }
+            }
+            likeWhere.push(`(${clauses.join(` ${joinOp} `)})`);
+          }
+          const whereSql = likeWhere.length > 0 ? `WHERE ${likeWhere.join(" AND ")}` : "";
+          return db
             .prepare(
               `SELECT
                  m.rowid AS _rowid,
@@ -1065,58 +1139,28 @@ export function searchExternalObeliskDb(
                  ${sourceExpr} AS source,
                  ${projectExpr} AS project,
                  ${branchExpr} AS git_branch,
-                 bm25(messages_fts) AS rank
-               FROM messages_fts
-               ${joinSql}
+                 NULL AS rank
+               FROM messages m
                LEFT JOIN sessions s ON s.id = m.${schema.msgSessionCol}
-               WHERE messages_fts MATCH ?
-               ${extraWhere}
-               ORDER BY rank ASC, m.rowid DESC
+               ${whereSql}
+               ORDER BY m.rowid DESC
                LIMIT ?`,
             )
-            .all(ftsMatchExpr, ...params, safeLimit * 4);
-        } catch {
-          candidateRows = [];
-        }
-      }
+            .all(...likeParams, safeLimit * 4);
+        };
 
-      if (candidateRows.length === 0) {
-        const likeWhere = [...where];
-        const likeParams = [...params];
-        if (trimmedQuery) {
-          for (const token of trimmedQuery.split(/\s+/).filter(Boolean)) {
-            if (schema.sessionTitleCol) {
-              likeWhere.push(`(m.${schema.msgTextCol} LIKE ? OR s.${schema.sessionTitleCol} LIKE ?)`);
-              likeParams.push(`%${token}%`, `%${token}%`);
-            } else {
-              likeWhere.push(`m.${schema.msgTextCol} LIKE ?`);
-              likeParams.push(`%${token}%`);
+        if (!trimmedQuery) {
+          candidateRows = runLike([], "AND");
+        } else {
+          const rawTokens = trimmedQuery.split(/\s+/).filter(Boolean);
+          candidateRows = runLike(rawTokens, "AND");
+          if (candidateRows.length === 0 && !rawFts) {
+            const salientTerms = extractSalientQueryTerms(trimmedQuery, { maxTerms: 8 });
+            if (salientTerms.length > 0) {
+              candidateRows = runLike(salientTerms, "OR");
             }
           }
         }
-        const whereSql = likeWhere.length > 0 ? `WHERE ${likeWhere.join(" AND ")}` : "";
-        candidateRows = db
-          .prepare(
-            `SELECT
-               m.rowid AS _rowid,
-               m.${schema.msgIdCol} AS message_id,
-               m.${schema.msgSessionCol} AS session_id,
-               ${roleExpr} AS role,
-               m.${schema.msgTextCol} AS content,
-               ${modelExpr} AS model,
-               ${tsExpr} AS created_at,
-               ${titleExpr} AS session_title,
-               ${sourceExpr} AS source,
-               ${projectExpr} AS project,
-               ${branchExpr} AS git_branch,
-               NULL AS rank
-             FROM messages m
-             LEFT JOIN sessions s ON s.id = m.${schema.msgSessionCol}
-             ${whereSql}
-             ORDER BY m.rowid DESC
-             LIMIT ?`,
-          )
-          .all(...likeParams, safeLimit * 4);
       }
 
       const filtered = candidateRows
@@ -1451,8 +1495,55 @@ export function queryExternalObeliskMemories(
           ? `JOIN memories m ON m.${schema.memIdCol} = memories_fts.memory_id`
           : `JOIN memories m ON m.rowid = memories_fts.rowid`;
         const extraWhere = where.length > 0 ? `AND ${where.join(" AND ")}` : "";
+        const extMemFtsSql = `SELECT
+             m.${schema.memIdCol} AS id,
+             ${blockExpr} AS block,
+             ${keyExpr} AS key,
+             m.${schema.memContentCol} AS content,
+             ${tsExpr} AS observed_at,
+             ${srcExpr} AS source
+           FROM memories_fts
+           ${joinSql}
+           WHERE memories_fts MATCH ?
+           ${extraWhere}
+           ORDER BY bm25(memories_fts) ASC, m.rowid DESC
+           LIMIT ?`;
         try {
-          rows = db
+          rows = db.prepare(extMemFtsSql).all(escaped, ...params, safeLimit);
+        } catch {
+          rows = [];
+        }
+        if (rows.length === 0) {
+          const relaxedExtMem = buildRelaxedFtsQuery(trimmedQuery, { segmentCjk: false });
+          if (relaxedExtMem && relaxedExtMem !== escaped) {
+            try {
+              rows = db.prepare(extMemFtsSql).all(relaxedExtMem, ...params, safeLimit);
+            } catch {
+              rows = [];
+            }
+          }
+        }
+      }
+
+      if (rows.length === 0) {
+        const runMemLike = (tokens, joinOp) => {
+          const likeWhere = [...where];
+          const likeParams = [...params];
+          if (tokens.length > 0) {
+            const clauses = [];
+            for (const token of tokens) {
+              if (schema.memKeyCol) {
+                clauses.push(`(m.${schema.memContentCol} LIKE ? OR m.${schema.memKeyCol} LIKE ?)`);
+                likeParams.push(`%${token}%`, `%${token}%`);
+              } else {
+                clauses.push(`m.${schema.memContentCol} LIKE ?`);
+                likeParams.push(`%${token}%`);
+              }
+            }
+            likeWhere.push(`(${clauses.join(` ${joinOp} `)})`);
+          }
+          const whereSql = likeWhere.length > 0 ? `WHERE ${likeWhere.join(" AND ")}` : "";
+          return db
             .prepare(
               `SELECT
                  m.${schema.memIdCol} AS id,
@@ -1461,49 +1552,25 @@ export function queryExternalObeliskMemories(
                  m.${schema.memContentCol} AS content,
                  ${tsExpr} AS observed_at,
                  ${srcExpr} AS source
-               FROM memories_fts
-               ${joinSql}
-               WHERE memories_fts MATCH ?
-               ${extraWhere}
-               ORDER BY bm25(memories_fts) ASC, m.rowid DESC
+               FROM memories m
+               ${whereSql}
+               ORDER BY m.rowid DESC
                LIMIT ?`,
             )
-            .all(escaped, ...params, safeLimit);
-        } catch {
-          rows = [];
-        }
-      }
+            .all(...likeParams, safeLimit);
+        };
 
-      if (rows.length === 0) {
-        const likeWhere = [...where];
-        const likeParams = [...params];
-        if (trimmedQuery) {
-          for (const token of trimmedQuery.split(/\s+/).filter(Boolean)) {
-            if (schema.memKeyCol) {
-              likeWhere.push(`(m.${schema.memContentCol} LIKE ? OR m.${schema.memKeyCol} LIKE ?)`);
-              likeParams.push(`%${token}%`, `%${token}%`);
-            } else {
-              likeWhere.push(`m.${schema.memContentCol} LIKE ?`);
-              likeParams.push(`%${token}%`);
+        if (!trimmedQuery) {
+          rows = runMemLike([], "AND");
+        } else {
+          rows = runMemLike(trimmedQuery.split(/\s+/).filter(Boolean), "AND");
+          if (rows.length === 0) {
+            const salientTerms = extractSalientQueryTerms(trimmedQuery, { maxTerms: 8 });
+            if (salientTerms.length > 0) {
+              rows = runMemLike(salientTerms, "OR");
             }
           }
         }
-        const whereSql = likeWhere.length > 0 ? `WHERE ${likeWhere.join(" AND ")}` : "";
-        rows = db
-          .prepare(
-            `SELECT
-               m.${schema.memIdCol} AS id,
-               ${blockExpr} AS block,
-               ${keyExpr} AS key,
-               m.${schema.memContentCol} AS content,
-               ${tsExpr} AS observed_at,
-               ${srcExpr} AS source
-             FROM memories m
-             ${whereSql}
-             ORDER BY m.rowid DESC
-             LIMIT ?`,
-          )
-          .all(...likeParams, safeLimit);
       }
 
       return rows.map((r) => ({

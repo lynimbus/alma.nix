@@ -21,6 +21,7 @@ import {
   rollbackHotMemory,
   runSync,
   sweepHotMemory,
+  syncAlmaIntegration,
   upsertHotEntry,
 } from "./service.mjs";
 
@@ -60,7 +61,8 @@ Commands:
   history               Show Git commit history for hot memory blocks
   rollback <commit>     Safely restore hot blocks to a previous Git commit and recompile MEMORY.md
   migrate               Import legacy monolithic MEMORY.md into hot MemFS blocks
-  status                Show hot budgets, Git HEAD, cold archive stats, and cursors
+  sync-alma             Register/update alma-memory in ~/.config/alma/mcp.json (and optionally Alma memory settings)
+  status                Show hot budgets, Git HEAD, cold archive stats, MCP status, and cursors
   mcp                   Run MCP JSON-RPC 2.0 server over stdio
 
 Global Options:
@@ -161,6 +163,15 @@ export function parseCli(argv = process.argv.slice(2)) {
       "exclude-id": { type: "string", multiple: true },
       "summary-only": { type: "boolean", default: false },
       "raw-fts": { type: "boolean", default: false },
+
+      // Alma native MCP integration options (sync-alma)
+      "server-name": { type: "string" },
+      command: { type: "string" },
+      "alma-api-url": { type: "string" },
+      "no-mcp-json": { type: "boolean", default: false },
+      "configure-alma-memory": { type: "boolean", default: false },
+      "no-auto-retrieve": { type: "boolean", default: false },
+      "max-retrieved": { type: "string" },
     },
   });
 
@@ -623,6 +634,34 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
         now: now(),
       });
       log(JSON.stringify(res, null, 2));
+      return 0;
+    }
+
+    case "sync-alma": {
+      const res = await syncAlmaIntegration(cfg, {
+        serverName: values["server-name"] ?? cfg.mcp?.serverName ?? "alma-memory",
+        command: values.command ?? "alma-memory-mcp",
+        syncMcpJson: !values["no-mcp-json"],
+        configureSettings: Boolean(values["configure-alma-memory"]),
+        autoRetrieve: !values["no-auto-retrieve"],
+        maxRetrievedMemories: values["max-retrieved"]
+          ? parseIntOpt(values["max-retrieved"], "max-retrieved")
+          : 5,
+        almaApiUrl: values["alma-api-url"] ?? cfg.mcp?.almaApiUrl ?? "http://127.0.0.1:23001",
+        dryRun: values["dry-run"],
+        fetchImpl: deps.fetchImpl,
+      });
+      if (values.json) {
+        log(JSON.stringify(res, null, 2));
+      } else {
+        const mcpMsg = res.mcpJson.skipped
+          ? "mcp.json skipped"
+          : `mcp.json (${res.mcpJson.path}): changed=${res.mcpJson.changed}`;
+        const setMsg = res.almaSettings.skipped
+          ? `alma settings skipped${res.almaSettings.reason ? ` (${res.almaSettings.reason})` : ""}`
+          : `alma settings (${res.almaSettings.apiUrl}): changed=${res.almaSettings.changed}`;
+        log(`${res.dryRun ? "[dry-run] " : ""}${mcpMsg}; ${setMsg}`);
+      }
       return 0;
     }
 

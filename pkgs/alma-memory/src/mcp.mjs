@@ -92,11 +92,14 @@ export const MCP_TOOLS = [
   {
     name: "memory_search",
     description:
-      "Search the cold lossless SQLite FTS5 conversation archive (and configured external Obelisk DB) by keyword and/or time range, applying Claude Code memorySelector-style lightweight relevance filtering & summary while preserving verbatim surrounding turns.",
+      "Search structured memories (hot/archive/obelisk) and the cold lossless SQLite FTS5 conversation archive (including external Obelisk DB) by keywords, natural-language user messages, or time range. Returns Alma-native `memories` (`[{id, content}]`) plus relevance-filtered cold `hits` with verbatim surrounding turns.",
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string", description: "Keywords or phrase (supports Chinese & English)." },
+        query: {
+          type: "string",
+          description: "Keywords, phrase, or natural-language message (supports Chinese & English).",
+        },
         context: {
           type: "string",
           description: "Optional current task or user prompt context used by the relevance selector.",
@@ -116,6 +119,11 @@ export const MCP_TOOLS = [
           type: "boolean",
           description:
             "Also query configured external Obelisk SQLite DB read-only (defaults to true when cold.obeliskDbPath is configured).",
+        },
+        include_memories: {
+          type: "boolean",
+          description:
+            "Also include matching structured memories (hot/archive/obelisk) in the returned `memories` list alongside cold conversation hits (defaults to config mcp.includeMemories).",
         },
         select: {
           type: "boolean",
@@ -343,6 +351,12 @@ async function dispatchToolCall(name, args, { cfg, now, callSelectorApi, fetchIm
     }
 
     case "memory_search": {
+      const configuredTimeout = cfg.cold?.selector?.timeout ?? 15;
+      const mcpTimeoutCap = cfg.mcp?.selectorTimeout ?? 5;
+      const includeMemories =
+        safeArgs.include_memories === undefined
+          ? Boolean(cfg.mcp?.includeMemories ?? true)
+          : Boolean(safeArgs.include_memories);
       const result = await searchColdWithSelector(obelisk, safeArgs.query ?? "", cfg, {
         contextHint: safeArgs.context ?? "",
         since: safeArgs.since,
@@ -354,8 +368,11 @@ async function dispatchToolCall(name, args, { cfg, now, callSelectorApi, fetchIm
         after: safeArgs.after ?? cfg.cold.contextAfter,
         limit: safeArgs.limit,
         includeObelisk,
+        includeMemories,
+        requireQueryOrFilter: true,
         select: safeArgs.select,
         selectorMode: safeArgs.selector_mode,
+        selectorTimeout: Math.min(configuredTimeout, mcpTimeoutCap),
         maxSelected: safeArgs.max_selected,
         maxCandidates: safeArgs.max_candidates,
         excludeMessageIds: safeArgs.exclude_message_ids,

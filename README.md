@@ -59,13 +59,31 @@ Standalone Nix flake for packaging **Alma**, daily backups (`alma-backup`), and 
             maxSelected = 5;
           };
         };
+        mcp = {
+          enable = true;
+          serverName = "alma-memory";
+          selectorTimeout = 5; # Stays below Alma's 8s MCP memory retrieval timeout
+          includeMemories = true;
+          syncAlmaMcpJson = true; # Keeps ~/.config/alma/mcp.json updated without store-path drift
+          configureAlmaMemory = {
+            enable = false; # Set true to auto-apply source="mcp" & autoRetrieve via Alma local API
+            autoRetrieve = true;
+            maxRetrievedMemories = 5;
+          };
+        };
       };
     };
   };
 }
 ```
 
-When enabled, `programs.alma.memory` installs `alma-memory` and `alma-memory-mcp`, generates `~/.config/alma-memory/config.json` and `~/.config/alma-memory/mcp-server.json`, and sets up `alma-memory-sync.{service,timer}` on Linux.
+When enabled, `programs.alma.memory` installs `alma-memory` and `alma-memory-mcp`, generates `~/.config/alma-memory/config.json`, `~/.config/alma-memory/mcp-server.json`, and `~/.config/alma-memory/alma-memory-settings.json`, keeps `~/.config/alma/mcp.json`'s `alma-memory` entry up to date on activation (`syncAlmaMcpJson = true`), and sets up `alma-memory-sync.{service,timer}` on Linux.
+
+To bind Alma's native MCP memory source (`settings.memory.source = "mcp"`, `mcpServer = "alma-memory"`, `autoRetrieve = true`) in one command while Alma is running:
+
+```bash
+alma-memory sync-alma --configure-alma-memory
+```
 
 If you have an existing monolithic `~/.config/alma/MEMORY.md`:
 1. Optionally run `alma-memory migrate` to import existing sections into `memory/system/*.md` (a `.legacy.bak` backup is created first).

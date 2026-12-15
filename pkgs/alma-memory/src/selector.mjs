@@ -18,7 +18,15 @@
 
 import { DEFAULT_API_URL, DEFAULT_COLD_SELECTOR_CONFIG, DEFAULT_MODEL } from "./config.mjs";
 import { MemoryError, MemoryValidationError } from "./errors.mjs";
-import { extractSalientQueryTerms, QUERY_STOPWORDS, sanitizeSingleLine } from "./utils.mjs";
+import {
+  evaluateConceptMatch,
+  extractQueryConcepts,
+  isLowInformationQuery,
+  QUERY_STOPWORDS,
+  sanitizeSessionTitle,
+  sanitizeSingleLine,
+  stripSystemWrappers,
+} from "./utils.mjs";
 
 export const COLD_MEMORY_SELECTOR_SYSTEM_PROMPT = `你是一个冷层记忆相关性筛选器（参考 Claude Code memorySelector 思路）。
 你会收到用户的检索查询（以及可选的当前任务上下文）和一组冷层候选对话的轻量清单（包含 id、来源、会话标题、时间、角色与简短片段）。
@@ -41,10 +49,6 @@ export const COLD_MEMORY_SELECTOR_SYSTEM_PROMPT = `你是一个冷层记忆相�
   ],
   "overview": "对本次筛选结果的简明综合摘要"
 }`;
-
-const CJK_RUN_RE = /[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]+/g;
-const LATIN_TOKEN_RE = /[a-z0-9][a-z0-9._:/+-]*/gi;
-const STOPWORDS = QUERY_STOPWORDS;
 
 export function buildCandidateId(hit) {
   return `${hit.source}|${hit.session_id}|${hit.match?.message_id ?? "unknown"}`;
@@ -80,63 +84,34 @@ function shortDate(raw) {
  * for lightweight deterministic relevance scoring and snippet centering.
  */
 export function extractQueryTerms(query = "", contextHint = "") {
-  const combined = [query, contextHint].filter((s) => typeof s === "string" && s.trim()).join(" ");
-  if (!combined.trim()) {
-    return { phrases: [], terms: [] };
+  const cleanQuery = typeof query === "string" ? query.trim() : "";
+  const cleanHint = typeof contextHint === "string" ? contextHint.trim() : "";
+  if (!cleanQuery && !cleanHint) {
+    return { phrases: [], terms: [], concepts: [] };
+  }
+  if (cleanQuery && isLowInformationQuery(cleanQuery) && (!cleanHint || isLowInformationQuery(cleanHint))) {
+    return { phrases: [], terms: [], concepts: [] };
   }
 
-  const phrases = [];
-  const quotedRe = /"([^"]+)"/g;
-  let qm;
-  while ((qm = quotedRe.exec(query || "")) !== null) {
-    const p = qm[1].trim().toLowerCase();
-    if (p) phrases.push(p);
+  const combined = [cleanQuery, cleanHint].filter(Boolean).join(" ");
+  const { concepts, terms, quotedPhrases } = extractQueryConcepts(combined, { maxConcepts: 24 });
+  if (concepts.length === 0) {
+    return { phrases: [], terms: [], concepts: [] };
   }
-  const rawQueryLower = (query || "").replaceAll('"', "").trim().toLowerCase();
-  if (rawQueryLower && rawQueryLower.length >= 2 && !phrases.includes(rawQueryLower)) {
+
+  const phrases = [...quotedPhrases];
+  const rawQueryLower = cleanQuery.replaceAll('"', "").trim().toLowerCase();
+  if (
+    rawQueryLower &&
+    rawQueryLower.length >= 2 &&
+    !QUERY_STOPWORDS.has(rawQueryLower) &&
+    !isLowInformationQuery(rawQueryLower) &&
+    !phrases.includes(rawQueryLower)
+  ) {
     phrases.push(rawQueryLower);
   }
 
-  const termSet = new Set();
-  const addTerm = (t) => {
-    const clean = t.trim().toLowerCase();
-    if (!clean || STOPWORDS.has(clean)) return;
-    termSet.add(clean);
-  };
-
-  for (const t of extractSalientQueryTerms(combined, { maxTerms: 24 })) {
-    addTerm(t);
-  }
-
-  for (const m of combined.match(LATIN_TOKEN_RE) ?? []) {
-    if (m.length >= 2) {
-      addTerm(m);
-      // Also index sub-parts of compound identifiers (e.g. `node:sqlite`, `alma-memory`).
-      if (/[:._/-]/.test(m)) {
-        for (const part of m.split(/[:._/-]+/)) {
-          if (part.length >= 2) addTerm(part);
-        }
-      }
-    }
-  }
-
-  // Fallback for very short CJK queries if salient extraction filtered everything out.
-  if (termSet.size === 0) {
-    for (const run of combined.match(CJK_RUN_RE) ?? []) {
-      if (run.length <= 4) {
-        addTerm(run);
-      }
-      if (run.length >= 2) {
-        for (let i = 0; i < run.length - 1; i += 1) {
-          addTerm(run.slice(i, i + 2));
-        }
-      } else if (run.length === 1) {
-        addTerm(run);
-      }
-    }
-  }
-
-  return { phrases, terms: [...termSet] };
+  return { phrases, terms, concepts };
 }
 
 /**
@@ -171,6 +146,32 @@ export function extractFocusedSnippet(rawText, terms = [], maxChars = 240) {
   return `${prefix}${clean.slice(start, end).trim()}${suffix}`;
 }
 
+function sanitizeHit(hit) {
+  const cleanedMatchContent = stripSystemWrappers(hit.match?.content || "");
+  if (!cleanedMatchContent) {
+    return null;
+  }
+  const cleanedTitle = sanitizeSessionTitle(hit.session_title || "");
+  const cleanedContext = Array.isArray(hit.context)
+    ? hit.context
+        .map((c) => {
+          const content = c.is_match ? cleanedMatchContent : stripSystemWrappers(c.content || "");
+          return { ...c, content };
+        })
+        .filter((c) => c.is_match || c.content.length > 0)
+    : hit.context;
+
+  return {
+    ...hit,
+    session_title: cleanedTitle,
+    match: {
+      ...hit.match,
+      content: cleanedMatchContent,
+    },
+    ...(cleanedContext !== undefined ? { context: cleanedContext } : {}),
+  };
+}
+
 /**
  * Build a compact Claude Code `memorySelector`-style candidate manifest from raw cold hits.
  * Excludes any hits already surfaced in the current session (`excludeMessageIds`).
@@ -190,14 +191,18 @@ export function buildCandidateManifest(
   const hitById = new Map();
   let excludedCount = 0;
 
-  for (const hit of hits) {
-    const id = buildCandidateId(hit);
-    const msgId = String(hit.match?.message_id ?? "");
+  for (const rawHit of hits) {
+    const id = buildCandidateId(rawHit);
+    const msgId = String(rawHit.match?.message_id ?? "");
     if (excludeSet.has(id) || (msgId && excludeSet.has(msgId))) {
       excludedCount += 1;
       continue;
     }
     if (hitById.has(id)) {
+      continue;
+    }
+    const hit = sanitizeHit(rawHit);
+    if (!hit) {
       continue;
     }
     hitById.set(id, hit);
@@ -346,31 +351,35 @@ export function selectRelevantStructuredMemories(
   if (!Array.isArray(structuredMemories) || structuredMemories.length === 0) {
     return [];
   }
-  const { phrases, terms } = extractQueryTerms(query, contextHint);
-  const hasSignal = phrases.length > 0 || terms.length > 0;
-  if (!hasSignal) {
+  const cleanQuery = String(query ?? "").trim();
+  const cleanHint = String(contextHint ?? "").trim();
+  if (cleanQuery && isLowInformationQuery(cleanQuery) && (!cleanHint || isLowInformationQuery(cleanHint))) {
     return [];
   }
-  const safeMin = Math.max(0, Math.min(1, Number(minScore ?? 0.15)));
+
+  const { phrases, concepts } = extractQueryTerms(cleanQuery, cleanHint);
+  if (concepts.length === 0 && phrases.length === 0) {
+    return [];
+  }
+  const combinedQuery = [cleanQuery, cleanHint].filter(Boolean).join(" ");
+  const safeMin = Math.max(0, Math.min(1, Number(minScore ?? DEFAULT_COLD_SELECTOR_CONFIG.minScore)));
   const safeMax = Math.max(1, Math.min(50, Number(maxItems) || 5));
-  const denom = Math.max(1, Math.min(terms.length, 4));
+  const denom = Math.max(1, Math.min(concepts.length, 4));
 
   const scored = [];
   for (const mem of structuredMemories) {
-    const contentLower = String(mem.content || "").toLowerCase();
+    const cleanedContent = stripSystemWrappers(String(mem.content || ""));
+    if (!cleanedContent) {
+      continue;
+    }
+    const contentLower = cleanedContent.toLowerCase();
     const keyLower = String(mem.key || "").toLowerCase();
     const blockLower = String(mem.block || "").toLowerCase();
+    const headerText = `${keyLower} ${blockLower}`.trim();
 
-    let matches = 0;
-    let keyHit = false;
-    for (const term of terms) {
-      const inContent = contentLower.includes(term);
-      const inKey = keyLower.includes(term) || blockLower.includes(term);
-      if (inContent || inKey) {
-        matches += 1;
-        if (inKey) keyHit = true;
-      }
-    }
+    const evalRes = evaluateConceptMatch(cleanedContent, headerText, combinedQuery, {
+      relaxed: concepts.length >= 2,
+    });
 
     let phraseHit = false;
     for (const phrase of phrases) {
@@ -380,13 +389,13 @@ export function selectRelevantStructuredMemories(
       }
     }
 
-    if (matches === 0 && !phraseHit) {
+    if (!evalRes.passed && !phraseHit) {
       continue;
     }
 
-    let score = Math.min(1, matches / denom) * 0.72;
+    let score = Math.min(1, evalRes.matchedConcepts / denom) * 0.72;
     if (phraseHit) score += 0.18;
-    if (keyHit) score += 0.1;
+    if (evalRes.titleHit) score += 0.1;
     if (mem.tier === "hot") score += 0.04;
 
     const rounded = Math.round(Math.min(1, Math.max(0, score)) * 100) / 100;
@@ -394,7 +403,7 @@ export function selectRelevantStructuredMemories(
       continue;
     }
     scored.push({
-      item: formatStructuredMemoryItem(mem, rounded),
+      item: formatStructuredMemoryItem({ ...mem, content: cleanedContent }, rounded),
       score: rounded,
       tsMs: toTimestampMs(mem.observed_at) ?? 0,
     });
@@ -413,6 +422,7 @@ function buildSelectorPayload({
   mode,
   fallback = false,
   fallbackReason = null,
+  skippedReason = null,
   candidateCount,
   excludedCount = 0,
   selectedEntries,
@@ -424,6 +434,7 @@ function buildSelectorPayload({
     mode,
     fallback,
     ...(fallbackReason ? { fallback_reason: fallbackReason } : {}),
+    ...(skippedReason ? { skipped_reason: skippedReason } : {}),
     candidate_count: candidateCount,
     excluded_count: excludedCount,
     selected_count: selectedEntries.length,
@@ -446,6 +457,26 @@ function buildSelectorPayload({
   };
 }
 
+function buildSkippedEmptyResult({ enabled, mode, reason, overview }) {
+  return {
+    memories: [],
+    count: 0,
+    total_candidates: 0,
+    summary: overview,
+    selector: buildSelectorPayload({
+      enabled: enabled && mode !== "off",
+      mode: !enabled || mode === "off" ? "off" : mode,
+      skippedReason: reason,
+      candidateCount: 0,
+      excludedCount: 0,
+      selectedEntries: [],
+      overview,
+      sources: {},
+    }),
+    hits: [],
+  };
+}
+
 /**
  * Deterministic zero-network relevance scoring, deduplication, and lightweight summarization.
  */
@@ -464,9 +495,22 @@ export function selectColdHitsHeuristic(
   } = {},
 ) {
   const safeMaxSelected = Math.max(1, Math.min(50, Number(maxSelected) || 5));
-  const safeMinScore = Math.max(0, Math.min(1, Number(minScore ?? 0.15)));
-  const { phrases, terms } = extractQueryTerms(query, contextHint);
-  const hasQuerySignal = phrases.length > 0 || terms.length > 0;
+  const safeMinScore = Math.max(0, Math.min(1, Number(minScore ?? DEFAULT_COLD_SELECTOR_CONFIG.minScore)));
+  const cleanQuery = String(query ?? "").trim();
+  const cleanHint = String(contextHint ?? "").trim();
+
+  if (cleanQuery && isLowInformationQuery(cleanQuery) && (!cleanHint || isLowInformationQuery(cleanHint))) {
+    return buildSkippedEmptyResult({
+      enabled: true,
+      mode: "heuristic",
+      reason: "low_information_query",
+      overview: "低信息量或闲聊短句，跳过记忆检索。",
+    });
+  }
+
+  const { phrases, terms, concepts } = extractQueryTerms(cleanQuery, cleanHint);
+  const hasQuerySignal = concepts.length > 0 || phrases.length > 0;
+  const combinedQuery = [cleanQuery, cleanHint].filter(Boolean).join(" ");
 
   const { manifest, hitById, excludedCount } = buildCandidateManifest(hits, {
     query,
@@ -478,38 +522,27 @@ export function selectColdHitsHeuristic(
   const nowMs = now instanceof Date ? now.getTime() : Date.now();
   const scored = manifest.map((item, idx) => {
     const hit = hitById.get(item.id);
-    const contentLower = String(hit.match?.content || "").toLowerCase();
-    const titleLower = String(hit.session_title || "").toLowerCase();
+    const contentText = String(hit.match?.content || "");
+    const titleText = String(hit.session_title || "");
+    const contentLower = contentText.toLowerCase();
+    const titleLower = titleText.toLowerCase();
     const contextLower = (hit.context ?? [])
       .filter((c) => !c.is_match)
       .map((c) => String(c.content || "").toLowerCase())
       .join(" ");
 
     let score = 0;
-    const matchedTerms = [];
+    let matchedTerms = [];
     let titleHit = false;
     let phraseHit = false;
+    let passesGate = true;
 
     if (hasQuerySignal) {
-      let contentMatches = 0;
-      let contextMatches = 0;
-      for (const term of terms) {
-        const inContent = contentLower.includes(term);
-        const inTitle = titleLower.includes(term);
-        const inContext = contextLower.includes(term);
-        if (inContent || inTitle) {
-          contentMatches += 1;
-          matchedTerms.push(term);
-          if (inTitle) titleHit = true;
-        } else if (inContext) {
-          contextMatches += 1;
-          matchedTerms.push(term);
-        }
-      }
-
-      const denom = Math.max(1, Math.min(terms.length, 4));
-      const directCoverage = Math.min(1, contentMatches / denom);
-      const contextCoverage = Math.min(1, contextMatches / denom);
+      const conceptEval = evaluateConceptMatch(contentText, titleText, combinedQuery, {
+        relaxed: concepts.length >= 2,
+      });
+      titleHit = conceptEval.titleHit;
+      matchedTerms = [...conceptEval.matchedTerms];
 
       for (const phrase of phrases) {
         if (contentLower.includes(phrase) || titleLower.includes(phrase)) {
@@ -518,28 +551,47 @@ export function selectColdHitsHeuristic(
         }
       }
 
-      // Weighted lexical + FTS rank + gentle recency score in [0, 1]
-      score += directCoverage * 0.62;
-      score += contextCoverage * 0.14;
-      if (phraseHit) score += 0.16;
-      if (titleHit) score += 0.08;
+      const hasDirectMatch = conceptEval.matchedConcepts > 0 || phraseHit;
+      passesGate = conceptEval.passed || phraseHit;
 
-      if (typeof hit.match?.rank === "number" && Number.isFinite(hit.match.rank)) {
-        // SQLite FTS5 bm25() returns negative scores (more negative = stronger match).
-        const rankBonus = Math.min(0.08, Math.max(0.02, 0.08 / (1 + idx * 0.35)));
-        score += rankBonus;
+      if (hasDirectMatch) {
+        let contextOnlyMatches = 0;
+        for (const concept of concepts) {
+          if (conceptEval.matchedTerms.includes(concept.term)) continue;
+          if (concept.variants.some((v) => contextLower.includes(v))) {
+            contextOnlyMatches += 1;
+          }
+        }
+
+        const denom = Math.max(1, Math.min(concepts.length || terms.length, 4));
+        const directCoverage = Math.min(1, conceptEval.matchedConcepts / denom);
+        const contextCoverage = Math.min(1, contextOnlyMatches / denom);
+
+        // Weighted lexical + FTS rank + gentle recency score in [0, 1]
+        score += directCoverage * 0.62;
+        score += contextCoverage * 0.12;
+        if (phraseHit) score += 0.16;
+        if (titleHit) score += 0.08;
+
+        if (typeof hit.match?.rank === "number" && Number.isFinite(hit.match.rank)) {
+          // SQLite FTS5 bm25() returns negative scores (more negative = stronger match).
+          const rankBonus = Math.min(0.08, Math.max(0.02, 0.08 / (1 + idx * 0.35)));
+          score += rankBonus;
+        }
+
+        const tsMs = toTimestampMs(hit.match?.created_at);
+        if (tsMs !== null && directCoverage > 0) {
+          const ageDays = Math.max(0, (nowMs - tsMs) / 86_400_000);
+          const recencyBonus = 0.04 / (1 + ageDays / 30);
+          score += recencyBonus;
+        }
       }
 
-      const tsMs = toTimestampMs(hit.match?.created_at);
-      if (tsMs !== null && directCoverage > 0) {
-        const ageDays = Math.max(0, (nowMs - tsMs) / 86_400_000);
-        const recencyBonus = 0.04 / (1 + ageDays / 30);
-        score += recencyBonus;
-      }
-
-      // Guard against pure recency/rank passing when zero query terms matched.
-      if (matchedTerms.length === 0 && !phraseHit) {
-        score = Math.min(score, 0.05);
+      // Guard against weak single-word scatter or zero-direct-match noise slipping through.
+      if (!hasDirectMatch) {
+        score = 0;
+      } else if (!passesGate) {
+        score = Math.min(score, Math.max(0, safeMinScore - 0.01));
       }
     } else {
       // Pure time-range browsing (no keyword): rank by recency cleanly.
@@ -554,7 +606,7 @@ export function selectColdHitsHeuristic(
     let reason;
     if (!hasQuerySignal) {
       reason = `按时间范围召回（${item.source}，${shortDate(item.created_at) || "未知日期"}）`;
-    } else if (uniqueMatched.length > 0) {
+    } else if (uniqueMatched.length > 0 && passesGate) {
       const extras = [];
       if (phraseHit) extras.push("完整短语命中");
       if (titleHit) extras.push("会话标题相关");
@@ -569,6 +621,7 @@ export function selectColdHitsHeuristic(
       hit,
       item,
       score: roundedScore,
+      passesGate,
       tsMs: toTimestampMs(item.created_at) ?? 0,
       selection: {
         score: roundedScore,
@@ -589,7 +642,7 @@ export function selectColdHitsHeuristic(
     if (selectedEntries.length >= safeMaxSelected) {
       break;
     }
-    if (hasQuerySignal && cand.score < safeMinScore) {
+    if (hasQuerySignal && (!cand.passesGate || cand.score < safeMinScore)) {
       continue;
     }
     const overlapsExisting = selectedEntries.some(
@@ -830,6 +883,22 @@ export async function selectRelevantColdHits(
   const effectiveMode = !enabled || mode === "off" ? "off" : mode;
   const safeMaxCandidates = Math.max(1, Math.min(100, Number(maxCandidates) || 20));
   const safeMaxSelected = Math.max(1, Math.min(50, Number(maxSelected) || 5));
+  const cleanQuery = String(query ?? "").trim();
+  const cleanHint = String(contextHint ?? "").trim();
+
+  if (
+    effectiveMode !== "off" &&
+    cleanQuery &&
+    isLowInformationQuery(cleanQuery) &&
+    (!cleanHint || isLowInformationQuery(cleanHint))
+  ) {
+    return buildSkippedEmptyResult({
+      enabled: true,
+      mode: effectiveMode,
+      reason: "low_information_query",
+      overview: "低信息量或闲聊短句，跳过记忆检索。",
+    });
+  }
 
   if (effectiveMode === "off") {
     const { manifest, hitById, excludedCount } = buildCandidateManifest(hits, {
@@ -1006,22 +1075,29 @@ export async function searchColdWithSelector(obeliskApi, query, cfg, opts = {}) 
   );
 
   if (opts.requireQueryOrFilter && !trimmedQuery && !hasExplicitFilter) {
-    return {
-      memories: [],
-      count: 0,
-      total_candidates: 0,
-      summary: "未提供检索关键词或筛选条件。",
-      selector: buildSelectorPayload({
-        enabled: enabled && mode !== "off",
-        mode: !enabled || mode === "off" ? "off" : mode,
-        candidateCount: 0,
-        excludedCount: 0,
-        selectedEntries: [],
-        overview: "未提供检索关键词或筛选条件。",
-        sources: {},
-      }),
-      hits: [],
-    };
+    return buildSkippedEmptyResult({
+      enabled,
+      mode,
+      reason: "empty_query",
+      overview: "未提供检索关键词或筛选条件。",
+    });
+  }
+
+  // Entry-point chitchat / emoji / low-information query gate: short-circuit immediately
+  // without querying SQLite or invoking the selector LLM ("宁缺毋滥").
+  const trimmedContext = String(opts.contextHint ?? "").trim();
+  if (
+    trimmedQuery &&
+    !opts.rawFts &&
+    isLowInformationQuery(trimmedQuery) &&
+    (!trimmedContext || isLowInformationQuery(trimmedContext))
+  ) {
+    return buildSkippedEmptyResult({
+      enabled,
+      mode,
+      reason: "low_information_query",
+      overview: "低信息量或闲聊短句，跳过记忆检索。",
+    });
   }
 
   const rawHits = obeliskApi.search(query ?? "", {

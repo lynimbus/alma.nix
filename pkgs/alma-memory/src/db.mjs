@@ -10,23 +10,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { MemoryError } from "./errors.mjs";
-import { findExecutableOnPath, parseStrictTimestamp } from "./utils.mjs";
-
-const SYSTEM_BLOCK_PATTERNS = [
-  /<system-reminder>[\s\S]*?<\/system-reminder>/gi,
-  /<environment_context>[\s\S]*?<\/environment_context>/gi,
-  /<user_rules>[\s\S]*?<\/user_rules>/gi,
-  /<skills>[\s\S]*?<\/skills>/gi,
-  /<alma-context>[\s\S]*?<\/alma-context>/gi,
-  /^TRAVEL SUGGESTION:.*$/gm,
-];
-
-const BOILERPLATE_PREFIXES = [
-  "Read HEARTBEAT.md if it exists",
-  "Check in on the user the way a close friend",
-];
-
-const EXACT_NOISE_TEXTS = new Set(["", "HEARTBEAT_OK", "NO_REPLY", "(no output)"]);
+import { findExecutableOnPath, parseStrictTimestamp, stripSystemWrappers } from "./utils.mjs";
 
 /**
  * Open a SQLite database strictly read-only (`PRAGMA query_only = ON`).
@@ -130,23 +114,7 @@ export function inspectAlmaSchema(db) {
 }
 
 export function cleanMessageText(rawText) {
-  let text = rawText.trim();
-  if (!text) {
-    return "";
-  }
-  for (const prefix of BOILERPLATE_PREFIXES) {
-    if (text.startsWith(prefix)) {
-      return "";
-    }
-  }
-  for (const pattern of SYSTEM_BLOCK_PATTERNS) {
-    text = text.replace(pattern, "");
-  }
-  text = text.replace(/\n{3,}/g, "\n\n").trim();
-  if (EXACT_NOISE_TEXTS.has(text)) {
-    return "";
-  }
-  return text;
+  return stripSystemWrappers(rawText);
 }
 
 /**

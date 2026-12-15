@@ -32,7 +32,7 @@ export const DEFAULT_COLD_SELECTOR_CONFIG = {
   maxCandidates: 20,
   maxSelected: 5,
   snippetChars: 240,
-  minScore: 0.15,
+  minScore: 0.35,
   apiUrl: null,
   model: null,
   apiKey: null,

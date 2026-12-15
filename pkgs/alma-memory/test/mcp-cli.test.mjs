@@ -575,28 +575,111 @@ test("Alma native MCP memory contract: tool discovery, natural-language queries,
     assert.deepEqual(noMatchResp.result.structuredContent.memories, []);
     assert.deepEqual(simulateAlmaParseMcpMemories(noMatchResp.result), []);
 
-    // 5. Pure conversational greeting or empty query returns empty `memories: []`.
-    const greetingResp = await handleMcpMessage(
-      {
-        jsonrpc: "2.0",
-        id: 5,
-        method: "tools/call",
-        params: { name: "memory_search", arguments: { query: "你好，谢谢！", limit: 5 } },
-      },
-      { cfg: cfgTight },
-    );
-    assert.deepEqual(simulateAlmaParseMcpMemories(greetingResp.result), []);
+    // 5. Pure conversational greeting, chitchat, emoji, or empty query returns empty `memories: []`.
+    for (const [idx, noisyQuery] of [
+      "你好，谢谢！",
+      "好的",
+      "👀",
+      "哈哈",
+      "ok",
+      "晚安",
+      "   ",
+    ].entries()) {
+      const resp = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: 5 + idx,
+          method: "tools/call",
+          params: { name: "memory_search", arguments: { query: noisyQuery, limit: 5 } },
+        },
+        { cfg: cfgTight },
+      );
+      assert.deepEqual(resp.result.structuredContent.hits, [], `expected empty hits for ${JSON.stringify(noisyQuery)}`);
+      assert.deepEqual(resp.result.structuredContent.memories, [], `expected empty memories for ${JSON.stringify(noisyQuery)}`);
+      assert.deepEqual(simulateAlmaParseMcpMemories(resp.result), [], `expected Alma parser empty for ${JSON.stringify(noisyQuery)}`);
+    }
+  });
+});
 
-    const blankResp = await handleMcpMessage(
+test("MCP memory_search strips Obelisk system context wrappers and drops header-only false matches", async () => {
+  await withTempEnv(async ({ root, almaDir, stateDir }) => {
+    const obeliskDbPath = path.join(root, "obelisk-wrapped.sqlite");
+    const odb = new DatabaseSync(obeliskDbPath);
+    odb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, started_at TEXT, ended_at TEXT);
+      CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT);
+      CREATE VIRTUAL TABLE messages_fts USING fts5(text, tokenize='unicode61');
+    `);
+    odb
+      .prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)")
+      .run("ob-s1", "antigravity-cli", "WireGuard 排障", "2026-12-13T10:00:00Z", "2026-12-13T10:05:00Z");
+    odb
+      .prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?)")
+      .run(
+        "ob-w1",
+        "ob-s1",
+        "user",
+        [
+          `[Context: <reminder>Authoritative Local DateTime: 2026-12-13 19:00:00 (Sunday, UTC+9).</reminder>`,
+          "",
+          "ACTIVE TASKS:",
+          "- verify wireguard tunnel",
+          "",
+          `TODAY'S TIME-CLUE REFERENCES (temporary, not this user's current message): [{"expression":"2026-12-13","quote":"unrelated-header-token"}]`,
+          "]",
+          "",
+          "[Message sent-at: 2026-12-13 19:00:00 Sun (Asia/Tokyo, UTC+09:00) sender local time; message time is not event/due/completion time.]",
+          "请确认 WireGuard MTU 1280 是否解决了分片丢包",
+          "",
+          "## Response Guidelines",
+          "- Be clear and concise in your explanations",
+        ].join("\n"),
+        "2026-12-13T10:00:00Z",
+      );
+    odb.exec("INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages;");
+    odb.close();
+
+    const cfg = resolveConfig({
+      ignoreConfigFile: true,
+      almaDir,
+      stateDir,
+      cold: { obeliskDbPath, selector: { mode: "heuristic" } },
+    });
+
+    // Real query returns cleaned dialogue without any system wrapper text.
+    const cleanResp = await handleMcpMessage(
       {
         jsonrpc: "2.0",
-        id: 6,
+        id: 1,
         method: "tools/call",
-        params: { name: "memory_search", arguments: { query: "   ", limit: 5 } },
+        params: { name: "memory_search", arguments: { query: "WireGuard MTU 1280", limit: 5 } },
       },
-      { cfg: cfgTight },
+      { cfg, now: () => new Date("2026-12-14T00:00:00Z") },
     );
-    assert.deepEqual(simulateAlmaParseMcpMemories(blankResp.result), []);
+    const parsedMems = simulateAlmaParseMcpMemories(cleanResp.result);
+    assert.equal(parsedMems.length, 1);
+    assert.match(parsedMems[0].content, /请确认 WireGuard MTU 1280 是否解决了分片丢包/);
+    assert.doesNotMatch(
+      parsedMems[0].content,
+      /Authoritative Local DateTime|Message sent-at|ACTIVE TASKS|TIME-CLUE|Response Guidelines/,
+    );
+    assert.equal(
+      cleanResp.result.structuredContent.hits[0].match.content,
+      "请确认 WireGuard MTU 1280 是否解决了分片丢包",
+    );
+
+    // Header-only token must NOT match via MCP memory_search.
+    const headerOnlyResp = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "unrelated-header-token", limit: 5 } },
+      },
+      { cfg, now: () => new Date("2026-12-14T00:00:00Z") },
+    );
+    assert.deepEqual(headerOnlyResp.result.structuredContent.hits, []);
+    assert.deepEqual(simulateAlmaParseMcpMemories(headerOnlyResp.result), []);
   });
 });
 

@@ -17,6 +17,7 @@ import { resolveConfig } from "../src/config.mjs";
 import { fetchAlmaMessagesLossless, withReadonlyDb } from "../src/db.mjs";
 import { applyHotPatch, createEmptyHotState } from "../src/hot-store.mjs";
 import { runArchive } from "../src/service.mjs";
+import { isLowInformationQuery, stripSystemWrappers } from "../src/utils.mjs";
 
 function createAlmaDb(dbPath, { walMode = true } = {}) {
   const db = new DatabaseSync(dbPath);
@@ -526,5 +527,264 @@ test("readonly DB fallback reads Alma DB inside a chmod 0555 directory", () => {
     } finally {
       fs.chmodSync(roDir, 0o755);
     }
+  });
+});
+
+test("chitchat / emoji / low-information queries are intercepted and FTS5 relaxed fallback enforces concept coverage", () => {
+  withTempDir((tmp) => {
+    const archiveDbPath = path.join(tmp, "archive.sqlite");
+    withColdDb(archiveDbPath, (db) => {
+      ingestIntoColdArchive(db, {
+        sessions: [
+          {
+            id: "s-chat",
+            source: "alma",
+            title: "日常对话与技术排障",
+            created_at: "2026-12-10T01:00:00Z",
+            updated_at: "2026-12-10T01:10:00Z",
+          },
+        ],
+        messages: [
+          { id: "c1", session_id: "s-chat", role: "user", content: "好的我重启了，你看看👀", created_at: "2026-12-10T01:00:00Z" },
+          { id: "c2", session_id: "s-chat", role: "assistant", content: "哈哈，没问题，晚安！ok", created_at: "2026-12-10T01:01:00Z" },
+          { id: "c3", session_id: "s-chat", role: "user", content: "今天在 NixOS 里排查 AMD 笔记本显卡直通和黑屏延保方案。", created_at: "2026-12-10T01:02:00Z" },
+          { id: "c4", session_id: "s-chat", role: "assistant", content: "今天写了一篇读书笔记，记录了普通配置思路。", created_at: "2026-12-10T01:03:00Z" },
+          { id: "c5", session_id: "s-chat", role: "user", content: "Alma 日常配置里把字体调大了一点。", created_at: "2026-12-10T01:04:00Z" },
+        ],
+      });
+
+      const hot = applyHotPatch(
+        createEmptyHotState(),
+        {
+          upserts: [
+            {
+              block: "decisions",
+              key: "gpu-passthrough",
+              content: "NixOS 笔记本保留混合显卡 RTD3 配置，不强行切直通。",
+              observed_at: "2026-12-10T01:05:00Z",
+            },
+          ],
+        },
+        { now: "2026-12-10T02:00:00Z" },
+      ).state;
+      syncHotStateToColdMemories(db, hot);
+
+      // 1. Chitchat, pure emoji, greetings, acknowledgments, and short digits return empty.
+      const noisyQueries = [
+        "好的",
+        "好的👀",
+        "👀",
+        "👍👍",
+        "哈哈",
+        "哈哈哈哈哈",
+        "ok",
+        "OK!",
+        "okay",
+        "晚安",
+        "早安",
+        "嗯嗯",
+        "行",
+        "收到",
+        "没问题",
+        "lol",
+        "???",
+        "666",
+        "123",
+        "帮我看看",
+        "先这样吧",
+      ];
+      for (const q of noisyQueries) {
+        assert.equal(isLowInformationQuery(q), true, `expected low-info: ${q}`);
+        assert.deepEqual(searchColdArchive(db, { query: q }), [], `expected empty hits for: ${q}`);
+      }
+
+      // 2. Meaningful queries still pass low-info check and match accurately.
+      for (const q of ["NixOS", "原话", "sing-box", "2026-12-10", "4060", "显卡直通"]) {
+        assert.equal(isLowInformationQuery(q), false, `expected valid query: ${q}`);
+      }
+
+      // 3. Relaxed FTS5 fallback on multi-concept natural-language query requires >=2 concepts
+      //    and rejects scattered single-word matches like "配置" or "Alma" alone.
+      const nlHits = searchColdArchive(db, {
+        query: "帮我查一下之前关于 NixOS 笔记本 显卡直通 的配置讨论来着",
+        before: 0,
+        after: 0,
+      });
+      assert.equal(nlHits.length, 1);
+      assert.equal(nlHits[0].match.message_id, "c3");
+
+      // 4. Long unpunctuated CJK phrase must NOT match an unrelated message on a single accidental 2-gram ("笔记").
+      const longCjkHits = searchColdArchive(db, {
+        query: "笔记本显卡黑屏延保",
+        before: 0,
+        after: 0,
+      });
+      assert.equal(longCjkHits.length, 1);
+      assert.equal(longCjkHits[0].match.message_id, "c3");
+    });
+  });
+});
+
+test("system time prefixes and context shells are stripped on ingestion and on read-only Obelisk retrieval", () => {
+  const wrappedUserMsg = [
+    `[Context: <reminder>Authoritative Local DateTime: 2026-12-13 18:33:31 (Sunday, UTC+9). If the user says "today/今天/今年/latest", use this date context and do not invent an old year.</reminder>`,
+    "",
+    "EMOTION SYSTEM — You have a layered emotion system that influences your tone.",
+    "Current state:",
+    "- Base mood: cheerful (energy: 6/10, valence: 6/10)",
+    "",
+    "ACTIVE TASKS:",
+    "- task-1: audit backup timer",
+    "- task-2: check disk usage",
+    "",
+    `TODAY'S TIME-CLUE REFERENCES (temporary, not this user's current message): [{"expression":"2026-12-13 18:00","quote":"sing-box restart log"}]`,
+    "",
+    "THREAD ID - Your current thread ID is: mxbnvaffk0fw2fh1bmb. Use this when creating thread-specific files.]",
+    "",
+    "## Relevant Memories",
+    "The following are relevant memories from previous conversations:",
+    "1. 用户使用 sing-box 自建代理 [Memory saved-at: 2026-12-06T13:34:18.238Z]",
+    "",
+    "NOTE: This is only the small subset of memories auto-retrieved for the current message — see instructions.",
+    "[Message sent-at: 2026-12-13 18:28:54 Sun (Asia/Tokyo, UTC+09:00) sender local time (= 2026-12-13T09:28:54.055Z); message time is not event/due/completion time.]",
+    "这个命令是不是卡住了，帮我排查 NixOS 磁盘挂载超时",
+    "",
+    "## Response Guidelines",
+    "- Be clear and concise in your explanations",
+    "- Use code blocks with appropriate language tags when showing code",
+    "[Message sent-at: 2026-12-13 18:28:54 Sun (Asia/Tokyo, UTC+09:00) sender local time (= 2026-12-13T09:28:54.055Z); message time is not event/due/completion time.]",
+    "这个命令是不是卡住了，帮我排查 NixOS 磁盘挂载超时",
+    "",
+    "## Response Guidelines",
+    "- Be clear and concise in your explanations",
+  ].join("\n");
+
+  // 1. Direct sanitizer strips wrappers cleanly, deduplicates duplicated sent-at payload,
+  //    drops pure system-only truncated blocks, and preserves normal prose/tool output.
+  assert.equal(stripSystemWrappers(wrappedUserMsg), "这个命令是不是卡住了，帮我排查 NixOS 磁盘挂载超时");
+  assert.equal(
+    stripSystemWrappers(
+      `[Context: <reminder>Authoritative Local DateTime: 2026-12-13 18:33:31 (Sunday, UTC+9).</reminder>\n\nEMOTION SYSTEM — truncated before closing`,
+    ),
+    "",
+  );
+  assert.equal(
+    stripSystemWrappers(
+      `[System: Your last message told the user you would do something. Do it now with your tools.]`,
+    ),
+    "",
+  );
+  assert.equal(
+    stripSystemWrappers(
+      `ACTIVE TASKS:\n- pending item 1\n\nTODAY'S TIME-CLUE REFERENCES (temporary, not this user's current message): [{"date":"2026-12-13"}]\n\n真正的用户正文`,
+    ),
+    "真正的用户正文",
+  );
+  // Normal technical content with `[Context: "..."]` or lowercase `active tasks` stays intact.
+  const normalToolOut = `docs/a.md\n  MD040 Fenced code blocks [Context: "\`\`\`"]\n  Check active tasks list.`;
+  assert.equal(stripSystemWrappers(normalToolOut), normalToolOut);
+
+  withTempDir((tmp) => {
+    const archiveDbPath = path.join(tmp, "archive.sqlite");
+    const obeliskDbPath = path.join(tmp, "obelisk.sqlite");
+
+    // 2. Local cold archive strips wrappers on ingestion and skips pure system-only rows.
+    withColdDb(archiveDbPath, (db) => {
+      const ingested = ingestIntoColdArchive(db, {
+        sessions: [
+          {
+            id: "s-clean",
+            source: "alma",
+            title: "[Message sent-at: 2026-12-13T09:28:54Z] 磁盘排障",
+            created_at: "2026-12-13T09:28:54Z",
+            updated_at: "2026-12-13T09:30:00Z",
+          },
+        ],
+        messages: [
+          {
+            id: "m-wrapped",
+            session_id: "s-clean",
+            role: "user",
+            content: wrappedUserMsg,
+            created_at: "2026-12-13T09:28:54Z",
+          },
+          {
+            id: "m-sysonly",
+            session_id: "s-clean",
+            role: "user",
+            content: "[System: Your last message told the user you would do something. Do it now.]",
+            created_at: "2026-12-13T09:29:00Z",
+          },
+        ],
+      });
+      assert.equal(ingested.messagesInserted, 1);
+
+      const hits = searchColdArchive(db, { query: "磁盘挂载超时", before: 0, after: 0 });
+      assert.equal(hits.length, 1);
+      assert.equal(hits[0].session_title, "磁盘排障");
+      assert.equal(hits[0].match.content, "这个命令是不是卡住了，帮我排查 NixOS 磁盘挂载超时");
+
+      // Terms that only appeared in the stripped header must NOT match.
+      assert.deepEqual(searchColdArchive(db, { query: "Authoritative Local DateTime" }), []);
+      assert.deepEqual(searchColdArchive(db, { query: "TODAY'S TIME-CLUE REFERENCES" }), []);
+      assert.deepEqual(searchColdArchive(db, { query: "ACTIVE TASKS" }), []);
+      assert.deepEqual(searchColdArchive(db, { query: "sing-box" }), []);
+    });
+
+    // 3. Read-only external Obelisk DB containing raw uncleaned wrappers is sanitized on retrieval,
+    //    and matches that occurred solely inside injected headers are dropped.
+    const odb = new DatabaseSync(obeliskDbPath);
+    odb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, started_at TEXT, ended_at TEXT);
+      CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT);
+      CREATE VIRTUAL TABLE messages_fts USING fts5(text, tokenize='unicode61');
+    `);
+    odb
+      .prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)")
+      .run("ob-wrap", "antigravity-cli", "磁盘排障<alma_notification>系统摘要</alma_notification>", "2026-12-13T09:28:00Z", "2026-12-13T09:30:00Z");
+    odb
+      .prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?)")
+      .run("ob-m1", "ob-wrap", "user", wrappedUserMsg, "2026-12-13T09:28:54Z");
+    odb
+      .prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?)")
+      .run(
+        "ob-m2",
+        "ob-wrap",
+        "user",
+        `[The 13 earliest messages of this conversation were left out to fit the context window.][Context: <reminder>Authoritative Local DateTime: 2026-12-13 18:33:31.</reminder>\n\nEMOTION SYSTEM — truncated dump mentioning sing-box`,
+        "2026-12-13T09:29:00Z",
+      );
+    odb
+      .prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?)")
+      .run("ob-m3", "ob-wrap", "assistant", "已定位到挂载超时原因是 systemd unit 依赖顺序。<alma_notification>已回复</alma_notification>", "2026-12-13T09:29:30Z");
+    odb.exec("INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages;");
+    odb.close();
+
+    const api = createObeliskQueryApi(archiveDbPath, { obeliskDbPath });
+
+    // Real dialogue query matches cleanly with stripped content & title.
+    const extHits = api.search("磁盘挂载超时", { source: "obelisk", before: 0, after: 2 });
+    assert.equal(extHits.length, 1);
+    assert.equal(extHits[0].session_title, "磁盘排障");
+    assert.equal(extHits[0].match.content, "这个命令是不是卡住了，帮我排查 NixOS 磁盘挂载超时");
+    // Context omits the truncated system-only turn ob-m2 and strips <alma_notification> from ob-m3.
+    assert.deepEqual(
+      extHits[0].context.map((c) => c.message_id),
+      ["ob-m1", "ob-m3"],
+    );
+    assert.equal(extHits[0].context[1].content, "已定位到挂载超时原因是 systemd unit 依赖顺序。");
+
+    // Queries matching ONLY inside `[Context: ...]`, `TODAY'S TIME-CLUE REFERENCES`,
+    // `ACTIVE TASKS`, or `## Relevant Memories` return empty from external Obelisk DB.
+    assert.deepEqual(api.search("Authoritative Local DateTime", { source: "obelisk" }), []);
+    assert.deepEqual(api.search("TODAY'S TIME-CLUE REFERENCES", { source: "obelisk" }), []);
+    assert.deepEqual(api.search("ACTIVE TASKS", { source: "obelisk" }), []);
+    assert.deepEqual(api.search("sing-box", { source: "obelisk" }), []);
+
+    // Session context lookup also returns clean messages.
+    const extCtx = api.messages("ob-wrap", { messageId: "ob-m1", before: 0, after: 2 });
+    assert.equal(extCtx.session.title, "磁盘排障");
+    assert.equal(extCtx.messages[0].content, "这个命令是不是卡住了，帮我排查 NixOS 磁盘挂载超时");
+    assert.equal(extCtx.messages.some((m) => m.message_id === "ob-m2"), false);
   });
 });

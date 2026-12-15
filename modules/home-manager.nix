@@ -434,7 +434,7 @@ in
 
           minScore = lib.mkOption {
             type = lib.types.float;
-            default = 0.15;
+            default = 0.35;
             description = "Minimum heuristic relevance score threshold (0.0 to 1.0) for filtering weak keyword matches.";
           };
 

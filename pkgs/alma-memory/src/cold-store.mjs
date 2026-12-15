@@ -15,10 +15,14 @@ import { CORE_BLOCKS } from "./hot-store.mjs";
 import {
   buildRelaxedFtsQuery,
   buildSafeFtsQuery,
+  evaluateConceptMatch,
   extractSalientQueryTerms,
+  isLowInformationQuery,
   parseStrictTimestamp,
   parseTimeBoundMs,
+  sanitizeSessionTitle,
   segmentForFts,
+  stripSystemWrappers,
 } from "./utils.mjs";
 
 export const COLD_SCHEMA_VERSION = 1;
@@ -183,10 +187,11 @@ export function ingestIntoColdArchive(db, { sessions = [], messages = [] }) {
       const createdMs = s.created_at_ms ?? parseStrictTimestamp(s.created_at, "created_at").getTime();
       const updatedMs =
         s.updated_at_ms ?? parseStrictTimestamp(s.updated_at || s.created_at, "updated_at").getTime();
+      const cleanTitle = sanitizeSessionTitle(s.title || "");
       upsertSessionStmt.run(
         s.id,
         s.source || "alma",
-        s.title || "",
+        cleanTitle,
         s.project ?? null,
         s.git_branch ?? null,
         s.created_at,
@@ -195,12 +200,17 @@ export function ingestIntoColdArchive(db, { sessions = [], messages = [] }) {
         updatedMs,
         typeof s.metadata === "string" ? s.metadata : JSON.stringify(s.metadata ?? {}),
       );
-      titleBySession.set(s.id, s.title || "");
+      titleBySession.set(s.id, cleanTitle);
       sessionsUpserted += 1;
     }
 
     for (const m of messages) {
       if (msgExistsStmt.get(m.id)) {
+        continue;
+      }
+
+      const cleanedContent = stripSystemWrappers(m.content);
+      if (!cleanedContent) {
         continue;
       }
 
@@ -210,10 +220,11 @@ export function ingestIntoColdArchive(db, { sessions = [], messages = [] }) {
           // Ensure parent session exists even if caller only passed messages.
           const createdMs =
             m.created_at_ms ?? parseStrictTimestamp(m.created_at, "created_at").getTime();
+          const cleanThreadTitle = sanitizeSessionTitle(m.thread_title || "");
           upsertSessionStmt.run(
             m.session_id,
             m.source || "alma",
-            m.thread_title || "",
+            cleanThreadTitle,
             null,
             null,
             m.created_at,
@@ -222,10 +233,10 @@ export function ingestIntoColdArchive(db, { sessions = [], messages = [] }) {
             createdMs,
             "{}",
           );
-          titleBySession.set(m.session_id, m.thread_title || "");
+          titleBySession.set(m.session_id, cleanThreadTitle);
           sessionsUpserted += 1;
         } else {
-          titleBySession.set(m.session_id, row.title || "");
+          titleBySession.set(m.session_id, sanitizeSessionTitle(row.title || ""));
         }
       }
 
@@ -238,8 +249,9 @@ export function ingestIntoColdArchive(db, { sessions = [], messages = [] }) {
 
       const createdMs =
         m.created_at_ms ?? parseStrictTimestamp(m.timestamp || m.created_at, "created_at").getTime();
-      const searchText = segmentForFts(m.content);
-      const sessionTitle = titleBySession.get(m.session_id) || m.thread_title || "";
+      const searchText = segmentForFts(cleanedContent);
+      const sessionTitle =
+        titleBySession.get(m.session_id) || sanitizeSessionTitle(m.thread_title || "");
       const titleSegmented = segmentForFts(sessionTitle);
 
       insertMsgStmt.run(
@@ -249,7 +261,7 @@ export function ingestIntoColdArchive(db, { sessions = [], messages = [] }) {
         nextTurn,
         m.source || "alma",
         m.role,
-        m.content,
+        cleanedContent,
         searchText,
         m.raw_json ?? JSON.stringify({ id: m.id, role: m.role, content: m.content }),
         m.model ?? null,
@@ -265,7 +277,7 @@ export function ingestIntoColdArchive(db, { sessions = [], messages = [] }) {
         m.source || "alma",
         m.role,
         titleSegmented,
-        m.content,
+        cleanedContent,
         searchText,
       );
 
@@ -469,27 +481,34 @@ export function getSessionContext(
     session: {
       id: session.id,
       source: session.source,
-      title: session.title,
+      title: sanitizeSessionTitle(session.title),
       created_at: session.created_at,
       updated_at: session.updated_at,
       message_count: Number(session.message_count),
     },
     anchor_message_id: anchorMsgId,
     anchor_turn_index: anchorTurn,
-    messages: rows.map((r) => ({
-      message_id: r.id,
-      session_id: r.session_id,
-      parent_uuid: r.parent_uuid ?? null,
-      turn_index: Number(r.turn_index),
-      source: r.source,
-      role: r.role,
-      content: r.content,
-      model: r.model ?? null,
-      created_at: r.created_at,
-      timestamp: r.timestamp,
-      is_match: anchorMsgId ? r.id === anchorMsgId : anchorTurn !== null && Number(r.turn_index) === Number(anchorTurn),
-      ...(includeRaw ? { raw_json: r.raw_json } : {}),
-    })),
+    messages: rows
+      .map((r) => {
+        const isMatch = anchorMsgId
+          ? r.id === anchorMsgId
+          : anchorTurn !== null && Number(r.turn_index) === Number(anchorTurn);
+        return {
+          message_id: r.id,
+          session_id: r.session_id,
+          parent_uuid: r.parent_uuid ?? null,
+          turn_index: Number(r.turn_index),
+          source: r.source,
+          role: r.role,
+          content: stripSystemWrappers(r.content),
+          model: r.model ?? null,
+          created_at: r.created_at,
+          timestamp: r.timestamp,
+          is_match: isMatch,
+          ...(includeRaw ? { raw_json: r.raw_json } : {}),
+        };
+      })
+      .filter((m) => m.is_match || m.content.length > 0),
   };
 }
 
@@ -518,7 +537,12 @@ export function searchColdArchive(
   const safeBefore = Math.max(0, Number(before) || 0);
   const safeAfter = Math.max(0, Number(after) || 0);
 
-  const ftsExpr = buildSafeFtsQuery(query || "", { rawFts });
+  const trimmedQuery = String(query ?? "").trim();
+  if (trimmedQuery && !rawFts && isLowInformationQuery(trimmedQuery)) {
+    return [];
+  }
+
+  const ftsExpr = buildSafeFtsQuery(trimmedQuery, { rawFts });
   const where = [];
   const params = [];
 
@@ -544,6 +568,8 @@ export function searchColdArchive(
   }
 
   let matchedRows;
+  let usedRelaxedFallback = false;
+  const fetchLimit = rawFts ? safeLimit : Math.max(safeLimit * 3, 24);
   if (ftsExpr) {
     const filterSql = where.length > 0 ? `AND ${where.join(" AND ")}` : "";
     const sql = `
@@ -568,17 +594,18 @@ export function searchColdArchive(
       LIMIT ?
     `;
     try {
-      matchedRows = db.prepare(sql).all(ftsExpr, ...params, safeLimit);
+      matchedRows = db.prepare(sql).all(ftsExpr, ...params, fetchLimit);
     } catch (err) {
       throw new MemoryValidationError(`invalid FTS5 query ${JSON.stringify(query)}: ${err.message}`, {
         cause: err,
       });
     }
     if (matchedRows.length === 0 && !rawFts) {
-      const relaxedExpr = buildRelaxedFtsQuery(query || "", { segmentCjk: true });
+      const relaxedExpr = buildRelaxedFtsQuery(trimmedQuery, { segmentCjk: true });
       if (relaxedExpr && relaxedExpr !== ftsExpr) {
+        usedRelaxedFallback = true;
         try {
-          matchedRows = db.prepare(sql).all(relaxedExpr, ...params, safeLimit);
+          matchedRows = db.prepare(sql).all(relaxedExpr, ...params, fetchLimit);
         } catch {
           matchedRows = [];
         }
@@ -605,8 +632,48 @@ export function searchColdArchive(
       ORDER BY m.created_at_ms DESC, m.turn_index DESC
       LIMIT ?
     `;
-    matchedRows = db.prepare(sql).all(...params, safeLimit);
+    matchedRows = db.prepare(sql).all(...params, fetchLimit);
   }
+
+  // Clean legacy wrappers and enforce concept-level precision on FTS5 matches (especially relaxed fallback).
+  const cleanedRows = [];
+  for (const row of matchedRows) {
+    const cleanedContent = stripSystemWrappers(row.content);
+    if (!cleanedContent) {
+      continue;
+    }
+    const cleanedTitle = sanitizeSessionTitle(row.session_title);
+    let conceptEval = null;
+    if (trimmedQuery && !rawFts) {
+      conceptEval = evaluateConceptMatch(cleanedContent, cleanedTitle, trimmedQuery, {
+        relaxed: usedRelaxedFallback,
+      });
+      if (!conceptEval.passed) {
+        continue;
+      }
+    }
+    cleanedRows.push({
+      ...row,
+      content: cleanedContent,
+      session_title: cleanedTitle,
+      _eval: conceptEval,
+    });
+  }
+
+  if (usedRelaxedFallback && cleanedRows.length > 1) {
+    cleanedRows.sort((a, b) => {
+      const mcDiff = (b._eval?.matchedConcepts ?? 0) - (a._eval?.matchedConcepts ?? 0);
+      if (mcDiff !== 0) return mcDiff;
+      const covDiff = (b._eval?.coverage ?? 0) - (a._eval?.coverage ?? 0);
+      if (Math.abs(covDiff) > 1e-6) return covDiff;
+      const rankA = a.rank === null ? 0 : Number(a.rank);
+      const rankB = b.rank === null ? 0 : Number(b.rank);
+      if (rankA !== rankB) return rankA - rankB;
+      return Number(b.created_at_ms ?? 0) - Number(a.created_at_ms ?? 0);
+    });
+  }
+
+  const finalRows = cleanedRows.slice(0, safeLimit);
 
   const contextStmt = db.prepare(`
     SELECT id, turn_index, role, content, model, created_at
@@ -615,7 +682,7 @@ export function searchColdArchive(
     ORDER BY turn_index ASC
   `);
 
-  return matchedRows.map((row) => {
+  return finalRows.map((row) => {
     const minTurn = Math.max(0, Number(row.turn_index) - safeBefore);
     const maxTurn = Number(row.turn_index) + safeAfter;
     const ctxRows = contextStmt.all(row.session_id, minTurn, maxTurn);
@@ -632,15 +699,20 @@ export function searchColdArchive(
         model: row.model ?? null,
         rank: row.rank === null ? null : Number(row.rank),
       },
-      context: ctxRows.map((c) => ({
-        message_id: c.id,
-        turn_index: Number(c.turn_index),
-        role: c.role,
-        created_at: c.created_at,
-        content: c.content,
-        model: c.model ?? null,
-        is_match: c.id === row.message_id,
-      })),
+      context: ctxRows
+        .map((c) => {
+          const isMatch = c.id === row.message_id;
+          return {
+            message_id: c.id,
+            turn_index: Number(c.turn_index),
+            role: c.role,
+            created_at: c.created_at,
+            content: isMatch ? row.content : stripSystemWrappers(c.content),
+            model: c.model ?? null,
+            is_match: isMatch,
+          };
+        })
+        .filter((c) => c.is_match || c.content.length > 0),
     };
   });
 }
@@ -695,6 +767,11 @@ export function listColdSessions(
 
 export function queryColdMemories(db, { tier = null, block = null, query = null, limit = 50 } = {}) {
   const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+  const trimmedQuery = String(query ?? "").trim();
+  if (trimmedQuery && isLowInformationQuery(trimmedQuery)) {
+    return [];
+  }
+
   const where = [];
   const params = [];
   if (tier) {
@@ -706,7 +783,7 @@ export function queryColdMemories(db, { tier = null, block = null, query = null,
     params.push(block);
   }
 
-  const ftsExpr = buildSafeFtsQuery(query || "");
+  const ftsExpr = buildSafeFtsQuery(trimmedQuery);
   if (ftsExpr) {
     const extraWhere = where.length > 0 ? `AND ${where.join(" AND ")}` : "";
     const memSql = `SELECT m.id, m.tier, m.block, m.key, m.content, m.observed_at, m.retired_at, m.reason, m.source, m.pinned
@@ -716,18 +793,22 @@ export function queryColdMemories(db, { tier = null, block = null, query = null,
        ${extraWhere}
        ORDER BY bm25(memories_fts) ASC, m.observed_at_ms DESC
        LIMIT ?`;
-    let rows = db.prepare(memSql).all(ftsExpr, ...params, safeLimit);
+    let usedRelaxed = false;
+    let rows = db.prepare(memSql).all(ftsExpr, ...params, Math.max(safeLimit * 2, 20));
     if (rows.length === 0) {
-      const relaxedExpr = buildRelaxedFtsQuery(query || "", { segmentCjk: true });
+      const relaxedExpr = buildRelaxedFtsQuery(trimmedQuery, { segmentCjk: true });
       if (relaxedExpr && relaxedExpr !== ftsExpr) {
+        usedRelaxed = true;
         try {
-          rows = db.prepare(memSql).all(relaxedExpr, ...params, safeLimit);
+          rows = db.prepare(memSql).all(relaxedExpr, ...params, Math.max(safeLimit * 2, 20));
         } catch {
           rows = [];
         }
       }
     }
-    return rows;
+    return rows
+      .filter((r) => evaluateConceptMatch(r.content, r.key, trimmedQuery, { relaxed: usedRelaxed }).passed)
+      .slice(0, safeLimit);
   }
 
   const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
@@ -1048,8 +1129,14 @@ export function searchExternalObeliskDb(
         params.push(normalizedSource);
       }
 
-      const trimmedQuery = (query || "").trim();
+      const trimmedQuery = String(query ?? "").trim();
+      if (trimmedQuery && !rawFts && isLowInformationQuery(trimmedQuery)) {
+        return [];
+      }
+
       let candidateRows = [];
+      let usedRelaxedFallback = false;
+      const overFetch = Math.max(safeLimit * 6, 48);
       const canUseFts =
         trimmedQuery &&
         schema.tables.has("messages_fts") &&
@@ -1091,15 +1178,16 @@ export function searchExternalObeliskDb(
            ORDER BY rank ASC, m.rowid DESC
            LIMIT ?`;
         try {
-          candidateRows = db.prepare(extFtsSql).all(ftsMatchExpr, ...params, safeLimit * 4);
+          candidateRows = db.prepare(extFtsSql).all(ftsMatchExpr, ...params, overFetch);
         } catch {
           candidateRows = [];
         }
         if (candidateRows.length === 0 && !rawFts) {
           const relaxedExtFts = buildRelaxedFtsQuery(trimmedQuery, { segmentCjk: false });
           if (relaxedExtFts && relaxedExtFts !== ftsMatchExpr) {
+            usedRelaxedFallback = true;
             try {
-              candidateRows = db.prepare(extFtsSql).all(relaxedExtFts, ...params, safeLimit * 4);
+              candidateRows = db.prepare(extFtsSql).all(relaxedExtFts, ...params, overFetch);
             } catch {
               candidateRows = [];
             }
@@ -1146,33 +1234,72 @@ export function searchExternalObeliskDb(
                ORDER BY m.rowid DESC
                LIMIT ?`,
             )
-            .all(...likeParams, safeLimit * 4);
+            .all(...likeParams, overFetch);
         };
 
         if (!trimmedQuery) {
           candidateRows = runLike([], "AND");
         } else {
           const rawTokens = trimmedQuery.split(/\s+/).filter(Boolean);
+          usedRelaxedFallback = false;
           candidateRows = runLike(rawTokens, "AND");
           if (candidateRows.length === 0 && !rawFts) {
             const salientTerms = extractSalientQueryTerms(trimmedQuery, { maxTerms: 8 });
             if (salientTerms.length > 0) {
+              usedRelaxedFallback = true;
               candidateRows = runLike(salientTerms, "OR");
             }
           }
         }
       }
 
-      const filtered = candidateRows
-        .filter((row) => {
-          if (sinceMs === null && untilMs === null) return true;
+      // Clean system prefixes/context shells from read-only external Obelisk messages and
+      // re-verify query match against the cleaned dialogue body so hits inside injected
+      // `[Context: ...]`, `TODAY'S TIME-CLUE REFERENCES`, or `## Relevant Memories` are dropped.
+      const cleanedCandidates = [];
+      for (const row of candidateRows) {
+        if (sinceMs !== null || untilMs !== null) {
           const tsMs = toTimestampMsSafe(row.created_at);
-          if (tsMs === null) return false;
-          if (sinceMs !== null && tsMs < sinceMs) return false;
-          if (untilMs !== null && tsMs > untilMs) return false;
-          return true;
-        })
-        .slice(0, safeLimit);
+          if (tsMs === null) continue;
+          if (sinceMs !== null && tsMs < sinceMs) continue;
+          if (untilMs !== null && tsMs > untilMs) continue;
+        }
+        const cleanedContent = stripSystemWrappers(row.content);
+        if (!cleanedContent) {
+          continue;
+        }
+        const cleanedTitle = sanitizeSessionTitle(row.session_title);
+        let conceptEval = null;
+        if (trimmedQuery && !rawFts) {
+          conceptEval = evaluateConceptMatch(cleanedContent, cleanedTitle, trimmedQuery, {
+            relaxed: usedRelaxedFallback,
+          });
+          if (!conceptEval.passed) {
+            continue;
+          }
+        }
+        cleanedCandidates.push({
+          ...row,
+          content: cleanedContent,
+          session_title: cleanedTitle,
+          _eval: conceptEval,
+        });
+      }
+
+      if (usedRelaxedFallback && cleanedCandidates.length > 1) {
+        cleanedCandidates.sort((a, b) => {
+          const mcDiff = (b._eval?.matchedConcepts ?? 0) - (a._eval?.matchedConcepts ?? 0);
+          if (mcDiff !== 0) return mcDiff;
+          const covDiff = (b._eval?.coverage ?? 0) - (a._eval?.coverage ?? 0);
+          if (Math.abs(covDiff) > 1e-6) return covDiff;
+          const rankA = a.rank === null || a.rank === undefined ? 0 : Number(a.rank);
+          const rankB = b.rank === null || b.rank === undefined ? 0 : Number(b.rank);
+          if (rankA !== rankB) return rankA - rankB;
+          return Number(b._rowid ?? 0) - Number(a._rowid ?? 0);
+        });
+      }
+
+      const filtered = cleanedCandidates.slice(0, safeLimit);
 
       const orderSql = schema.msgTurnCol ? `ORDER BY m.${schema.msgTurnCol} ASC, m.rowid ASC` : `ORDER BY m.rowid ASC`;
       const metaFilter = schema.msgIsMetaCol ? `AND COALESCE(m.${schema.msgIsMetaCol}, 0) = 0` : "";
@@ -1217,15 +1344,20 @@ export function searchExternalObeliskDb(
             model: row.model ?? null,
             rank: row.rank === null || row.rank === undefined ? null : Number(row.rank),
           },
-          context: windowRows.map((c, i) => ({
-            message_id: String(c.message_id),
-            turn_index: start + i,
-            role: c.role,
-            created_at: String(c.created_at ?? ""),
-            content: c.content,
-            model: c.model ?? null,
-            is_match: String(c.message_id) === String(row.message_id),
-          })),
+          context: windowRows
+            .map((c, i) => {
+              const isMatch = String(c.message_id) === String(row.message_id);
+              return {
+                message_id: String(c.message_id),
+                turn_index: start + i,
+                role: c.role,
+                created_at: String(c.created_at ?? ""),
+                content: isMatch ? row.content : stripSystemWrappers(c.content),
+                model: c.model ?? null,
+                is_match: isMatch,
+              };
+            })
+            .filter((c) => c.is_match || c.content.length > 0),
         };
       });
     },
@@ -1330,7 +1462,7 @@ export function getExternalObeliskSessionContext(
         session: {
           id: String(session.id),
           source: fullSource,
-          title: session.title,
+          title: sanitizeSessionTitle(session.title),
           project: session.project ?? null,
           git_branch: session.git_branch ?? null,
           created_at: String(session.created_at ?? ""),
@@ -1339,24 +1471,27 @@ export function getExternalObeliskSessionContext(
         },
         anchor_message_id: anchorMsgId,
         anchor_turn_index: anchorTurn,
-        messages: windowMsgs.map((r, i) => {
-          const turnIdx = windowStart + i;
-          return {
-            message_id: String(r.message_id),
-            session_id: String(session.id),
-            parent_uuid: r.parent_uuid ?? null,
-            turn_index: turnIdx,
-            source: fullSource,
-            role: r.role,
-            content: r.content,
-            model: r.model ?? null,
-            created_at: String(r.created_at ?? ""),
-            timestamp: String(r.created_at ?? ""),
-            is_match: anchorMsgId
+        messages: windowMsgs
+          .map((r, i) => {
+            const turnIdx = windowStart + i;
+            const isMatch = anchorMsgId
               ? String(r.message_id) === String(anchorMsgId)
-              : anchorTurn !== null && turnIdx === Number(anchorTurn),
-          };
-        }),
+              : anchorTurn !== null && turnIdx === Number(anchorTurn);
+            return {
+              message_id: String(r.message_id),
+              session_id: String(session.id),
+              parent_uuid: r.parent_uuid ?? null,
+              turn_index: turnIdx,
+              source: fullSource,
+              role: r.role,
+              content: stripSystemWrappers(r.content),
+              model: r.model ?? null,
+              created_at: String(r.created_at ?? ""),
+              timestamp: String(r.created_at ?? ""),
+              is_match: isMatch,
+            };
+          })
+          .filter((m) => m.is_match || m.content.length > 0),
       };
     },
     null,
@@ -1483,8 +1618,13 @@ export function queryExternalObeliskMemories(
         params.push(block);
       }
 
-      const trimmedQuery = (query || "").trim();
+      const trimmedQuery = String(query ?? "").trim();
+      if (trimmedQuery && isLowInformationQuery(trimmedQuery)) {
+        return [];
+      }
       let rows = [];
+      let usedRelaxed = false;
+      const memFetchLimit = Math.max(safeLimit * 2, 20);
       if (trimmedQuery && schema.tables.has("memories_fts")) {
         const escaped = trimmedQuery
           .split(/\s+/)
@@ -1509,15 +1649,16 @@ export function queryExternalObeliskMemories(
            ORDER BY bm25(memories_fts) ASC, m.rowid DESC
            LIMIT ?`;
         try {
-          rows = db.prepare(extMemFtsSql).all(escaped, ...params, safeLimit);
+          rows = db.prepare(extMemFtsSql).all(escaped, ...params, memFetchLimit);
         } catch {
           rows = [];
         }
         if (rows.length === 0) {
           const relaxedExtMem = buildRelaxedFtsQuery(trimmedQuery, { segmentCjk: false });
           if (relaxedExtMem && relaxedExtMem !== escaped) {
+            usedRelaxed = true;
             try {
-              rows = db.prepare(extMemFtsSql).all(relaxedExtMem, ...params, safeLimit);
+              rows = db.prepare(extMemFtsSql).all(relaxedExtMem, ...params, memFetchLimit);
             } catch {
               rows = [];
             }
@@ -1557,34 +1698,47 @@ export function queryExternalObeliskMemories(
                ORDER BY m.rowid DESC
                LIMIT ?`,
             )
-            .all(...likeParams, safeLimit);
+            .all(...likeParams, memFetchLimit);
         };
 
         if (!trimmedQuery) {
           rows = runMemLike([], "AND");
         } else {
+          usedRelaxed = false;
           rows = runMemLike(trimmedQuery.split(/\s+/).filter(Boolean), "AND");
           if (rows.length === 0) {
             const salientTerms = extractSalientQueryTerms(trimmedQuery, { maxTerms: 8 });
             if (salientTerms.length > 0) {
+              usedRelaxed = true;
               rows = runMemLike(salientTerms, "OR");
             }
           }
         }
       }
 
-      return rows.map((r) => ({
-        id: `obelisk:${r.id}`,
-        tier: "obelisk",
-        block: String(r.block || "obelisk"),
-        key: String(r.key || r.id),
-        content: String(r.content || ""),
-        observed_at: String(r.observed_at || ""),
-        retired_at: null,
-        reason: null,
-        source: r.source ? `obelisk:${r.source}` : "obelisk",
-        pinned: 0,
-      }));
+      const cleaned = [];
+      for (const r of rows) {
+        const content = stripSystemWrappers(String(r.content || ""));
+        if (!content) continue;
+        const key = String(r.key || r.id);
+        if (trimmedQuery && !evaluateConceptMatch(content, key, trimmedQuery, { relaxed: usedRelaxed }).passed) {
+          continue;
+        }
+        cleaned.push({
+          id: `obelisk:${r.id}`,
+          tier: "obelisk",
+          block: String(r.block || "obelisk"),
+          key,
+          content,
+          observed_at: String(r.observed_at || ""),
+          retired_at: null,
+          reason: null,
+          source: r.source ? `obelisk:${r.source}` : "obelisk",
+          pinned: 0,
+        });
+        if (cleaned.length >= safeLimit) break;
+      }
+      return cleaned;
     },
     [],
   );

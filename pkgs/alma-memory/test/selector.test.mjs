@@ -15,6 +15,7 @@ import {
   searchColdWithSelector,
   selectColdHitsHeuristic,
   selectRelevantColdHits,
+  selectRelevantStructuredMemories,
 } from "../src/selector.mjs";
 
 function makeHit({
@@ -380,4 +381,134 @@ test("searchColdWithSelector end-to-end federates local archive + external Obeli
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("searchColdWithSelector short-circuits chitchat/emoji queries at entry without querying DB or LLM", async () => {
+  let searchCalled = 0;
+  let memoriesCalled = 0;
+  let llmCalled = 0;
+  const fakeObelisk = {
+    search() {
+      searchCalled += 1;
+      return [makeHit({ content: "好的，收到，哈哈👀 ok 晚安" })];
+    },
+    memories() {
+      memoriesCalled += 1;
+      return [{ id: "hot:profile:p1", tier: "hot", block: "profile", key: "p1", content: "好的 晚安", observed_at: "2026-12-10T00:00:00Z" }];
+    },
+  };
+  const cfg = resolveConfig({
+    ignoreConfigFile: true,
+    cold: { selector: { mode: "auto" } },
+  });
+
+  for (const q of ["好的", "👀", "哈哈", "ok", "晚安", "好的👀", "收到！", "???"]) {
+    const res = await searchColdWithSelector(fakeObelisk, q, cfg, {
+      includeMemories: true,
+      requireQueryOrFilter: true,
+      callSelectorApi: async () => {
+        llmCalled += 1;
+        return { selected: [], overview: "" };
+      },
+    });
+    assert.equal(res.count, 0, `expected 0 hits for ${q}`);
+    assert.deepEqual(res.hits, []);
+    assert.deepEqual(res.memories, []);
+    assert.equal(res.selector.skipped_reason, "low_information_query");
+  }
+
+  assert.equal(searchCalled, 0);
+  assert.equal(memoriesCalled, 0);
+  assert.equal(llmCalled, 0);
+});
+
+test("heuristic selector and structured memory filter enforce concept coverage and strip residual system wrappers", () => {
+  // 3-concept query: single generic word match ("配置") or context-only match must be filtered out even at low minScore.
+  const candidates = [
+    makeHit({
+      source: "obelisk:antigravity-cli",
+      sessionId: "s-wrapped",
+      sessionTitle: "[Message sent-at: 2026-12-13T09:00:00Z] 代理与路由排查",
+      messageId: "m-good",
+      turnIndex: 1,
+      content:
+        "[Context: <reminder>Authoritative Local DateTime: 2026-12-13 18:00:00.</reminder>\n\nACTIVE TASKS:\n- foo]\n\n[Message sent-at: 2026-12-13 18:00:00 Sun]\n修改 sing-box 透明代理的 DNS 路由配置。\n\n## Response Guidelines\n- Be clear and concise",
+      rank: -4.0,
+    }),
+    makeHit({
+      source: "alma",
+      sessionId: "s-scatter",
+      sessionTitle: "随便聊聊",
+      messageId: "m-scatter",
+      turnIndex: 0,
+      content: "今天改了一下终端字体的普通配置。",
+      rank: -1.5,
+    }),
+    makeHit({
+      source: "alma",
+      sessionId: "s-ctxonly",
+      sessionTitle: "无关会话",
+      messageId: "m-ctxonly",
+      turnIndex: 1,
+      content: "嗯，我先去吃个饭。",
+      rank: -2.0,
+      context: [
+        {
+          message_id: "m-prev",
+          turn_index: 0,
+          role: "user",
+          created_at: "2026-12-10T10:00:00Z",
+          content: "刚才顺嘴提了一句 sing-box 透明代理配置。",
+          is_match: false,
+        },
+        {
+          message_id: "m-ctxonly",
+          turn_index: 1,
+          role: "assistant",
+          created_at: "2026-12-10T10:01:00Z",
+          content: "嗯，我先去吃个饭。",
+          is_match: true,
+        },
+      ],
+    }),
+  ];
+
+  const res = selectColdHitsHeuristic(candidates, {
+    query: "sing-box 透明代理 配置",
+    minScore: 0.15,
+    now: new Date("2026-12-14T00:00:00Z"),
+  });
+
+  assert.equal(res.count, 1);
+  assert.equal(res.hits[0].match.message_id, "m-good");
+  assert.equal(res.hits[0].match.content, "修改 sing-box 透明代理的 DNS 路由配置。");
+  assert.equal(res.hits[0].session_title, "代理与路由排查");
+  assert.doesNotMatch(res.memories[0].content, /Authoritative Local DateTime|Message sent-at|Response Guidelines|ACTIVE TASKS/);
+
+  // Structured memories also reject low-info queries and weak single-word scatter.
+  const structured = [
+    {
+      id: "hot:decisions:proxy",
+      tier: "hot",
+      block: "decisions",
+      key: "proxy-setup",
+      content: "sing-box 透明代理走 nftables 路由配置。",
+      observed_at: "2026-12-10T00:00:00Z",
+    },
+    {
+      id: "hot:preferences:font",
+      tier: "hot",
+      block: "preferences",
+      key: "font-cfg",
+      content: "终端字体普通配置为 JetBrains Mono。",
+      observed_at: "2026-12-10T00:00:00Z",
+    },
+  ];
+  assert.deepEqual(selectRelevantStructuredMemories(structured, { query: "好的👀" }), []);
+  const keptStructured = selectRelevantStructuredMemories(structured, {
+    query: "sing-box 透明代理 配置",
+    minScore: 0.15,
+  });
+  assert.equal(keptStructured.length, 1);
+  assert.equal(keptStructured[0].id, "hot:decisions:proxy");
 });

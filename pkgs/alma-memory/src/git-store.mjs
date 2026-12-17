@@ -88,6 +88,7 @@ export function buildCommitMessage(action, summary = null) {
   if (summary.superseded?.length) tokens.push(`^${summary.superseded.length} superseded`);
   if (summary.retired?.length) tokens.push(`x${summary.retired.length} retired`);
   if (summary.demoted?.length) tokens.push(`v${summary.demoted.length} demoted`);
+  if (summary.workingStateUpdated) tokens.push("~working_state");
   const headline =
     tokens.length > 0
       ? `memory(${action}): ${tokens.join(", ")}`
@@ -99,6 +100,7 @@ export function buildCommitMessage(action, summary = null) {
   for (const s of summary.superseded ?? []) details.push(`- supersede ${s.block}:${s.key} -> ${s.by}`);
   for (const r of summary.retired ?? []) details.push(`- retire ${r.block}:${r.key} (${r.reason})`);
   for (const d of summary.demoted ?? []) details.push(`- demote ${d.block}:${d.key} (${d.reason})`);
+  if (summary.workingStateUpdated) details.push("- update working_state (72h rolling)");
 
   if (details.length === 0) {
     return headline;

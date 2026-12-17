@@ -10,7 +10,7 @@ import { createObeliskQueryApi } from "./cold-store.mjs";
 import { resolveConfig } from "./config.mjs";
 import { MemoryError } from "./errors.mjs";
 import { getMemoryHistory } from "./git-store.mjs";
-import { CORE_BLOCKS, formatHotEntryLine, loadHotState } from "./hot-store.mjs";
+import { ALL_HOT_BLOCKS, formatHotEntryLine, isRollingBlock, loadHotState } from "./hot-store.mjs";
 import { startMcpServer } from "./mcp.mjs";
 import { searchColdWithSelector } from "./selector.mjs";
 import {
@@ -52,7 +52,7 @@ Commands:
   distill               Run hot-layer LLM distillation only
   sweep                 Sink expired / stale / over-budget hot entries to archive/ and recompile MEMORY.md
   compile               Recompile MEMORY.md from memory/system/*.md
-  blocks [block]        Show active hot blocks (profile | preferences | decisions)
+  blocks [block]        Show active hot blocks (profile | preferences | decisions | working_state)
   set                   Add or explicitly override a hot block entry (auto Git commit)
   retire                Explicitly invalidate and sink a hot block entry to archive/
   search [query]        Search cold FTS5 archive by keyword & time range with verbatim surrounding turns
@@ -121,9 +121,12 @@ export function parseCli(argv = process.argv.slice(2)) {
       "profile-limit-chars": { type: "string" },
       "preferences-limit-chars": { type: "string" },
       "decisions-limit-chars": { type: "string" },
+      "working-state-limit-chars": { type: "string" },
+      "working-state-max-entries": { type: "string" },
       "profile-ttl-days": { type: "string" },
       "preferences-ttl-days": { type: "string" },
       "decisions-ttl-days": { type: "string" },
+      "working-state-ttl-hours": { type: "string" },
       block: { type: "string" },
       key: { type: "string" },
       content: { type: "string" },
@@ -185,11 +188,26 @@ export function parseCli(argv = process.argv.slice(2)) {
     hotOverrides.preferencesLimitChars = parseIntOpt(values["preferences-limit-chars"], "preferences-limit-chars");
   if (values["decisions-limit-chars"])
     hotOverrides.decisionsLimitChars = parseIntOpt(values["decisions-limit-chars"], "decisions-limit-chars");
+  if (values["working-state-limit-chars"])
+    hotOverrides.workingStateLimitChars = parseIntOpt(
+      values["working-state-limit-chars"],
+      "working-state-limit-chars",
+    );
+  if (values["working-state-max-entries"])
+    hotOverrides.workingStateMaxEntries = parseIntOpt(
+      values["working-state-max-entries"],
+      "working-state-max-entries",
+    );
   if (values["profile-ttl-days"]) hotOverrides.profileTtlDays = parseIntOpt(values["profile-ttl-days"], "profile-ttl-days");
   if (values["preferences-ttl-days"])
     hotOverrides.preferencesTtlDays = parseIntOpt(values["preferences-ttl-days"], "preferences-ttl-days");
   if (values["decisions-ttl-days"])
     hotOverrides.decisionsTtlDays = parseIntOpt(values["decisions-ttl-days"], "decisions-ttl-days");
+  if (values["working-state-ttl-hours"])
+    hotOverrides.workingStateTtlHours = parseIntOpt(
+      values["working-state-ttl-hours"],
+      "working-state-ttl-hours",
+    );
 
   const coldOverrides = {};
   if (values["obelisk-db"]) coldOverrides.obeliskDbPath = values["obelisk-db"];
@@ -364,8 +382,8 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
     case "blocks": {
       const state = loadHotState(cfg.memoryDir, cfg.hot);
       const targetBlock = args[0] ?? values.block ?? null;
-      const selected = targetBlock ? [targetBlock] : CORE_BLOCKS;
-      if (targetBlock && !CORE_BLOCKS.includes(targetBlock)) {
+      const selected = targetBlock ? [targetBlock] : ALL_HOT_BLOCKS;
+      if (targetBlock && !ALL_HOT_BLOCKS.includes(targetBlock)) {
         throw new MemoryError(`unknown block: ${targetBlock}`);
       }
       if (values.json) {
@@ -374,7 +392,7 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
           out[b] = {
             meta: state.hot[b].meta,
             entries: state.hot[b].entries,
-            ...(values.archived ? { archived: state.archive[b].entries } : {}),
+            ...(values.archived && !isRollingBlock(b) ? { archived: state.archive[b].entries } : {}),
           };
         }
         log(JSON.stringify(out, null, 2));
@@ -388,7 +406,7 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
               log(`  ${formatHotEntryLine(e)}`);
             }
           }
-          if (values.archived && state.archive[b].entries.length > 0) {
+          if (values.archived && !isRollingBlock(b) && state.archive[b].entries.length > 0) {
             log(`  --- archived (${state.archive[b].entries.length}) ---`);
             for (const a of state.archive[b].entries) {
               log(`  - [${a.key}] (${a.observed_at} -> ${a.retired_at} | ${a.reason}) ${a.content}`);

@@ -11,7 +11,13 @@ import readline from "node:readline";
 import { createObeliskQueryApi } from "./cold-store.mjs";
 import { MemoryError } from "./errors.mjs";
 import { getMemoryHistory } from "./git-store.mjs";
-import { CORE_BLOCKS, loadHotState, renderHotBlockMarkdown } from "./hot-store.mjs";
+import {
+  ALL_HOT_BLOCKS,
+  CORE_BLOCKS,
+  isRollingBlock,
+  loadHotState,
+  renderHotBlockMarkdown,
+} from "./hot-store.mjs";
 import { searchColdWithSelector } from "./selector.mjs";
 import { retireHotEntry, rollbackHotMemory, upsertHotEntry } from "./service.mjs";
 
@@ -25,14 +31,14 @@ export const MCP_TOOLS = [
   {
     name: "memory_read_blocks",
     description:
-      "Read resident hot memory blocks (profile, preferences, decisions) with mandatory timestamps, and optionally sunken archive entries.",
+      "Read resident hot memory blocks (profile, preferences, decisions, and rolling 72h working_state) with mandatory timestamps, and optionally sunken archive entries for slow-variable blocks.",
     inputSchema: {
       type: "object",
       properties: {
         block: {
           type: "string",
-          enum: CORE_BLOCKS,
-          description: "Optional single block name; omit to read all core blocks.",
+          enum: ALL_HOT_BLOCKS,
+          description: "Optional single block name; omit to read all hot blocks.",
         },
         include_archived: {
           type: "boolean",
@@ -45,12 +51,12 @@ export const MCP_TOOLS = [
   {
     name: "memory_upsert",
     description:
-      "Add or explicitly override an entry in a hot memory block (profile, preferences, decisions). New conclusions replace old ones by key or `supersedes`, automatically sink superseded/stale entries to archive/, recompile MEMORY.md, and commit to Git.",
+      "Add or explicitly override an entry in a hot memory block (profile, preferences, decisions, or rolling 72h working_state). Slow-variable blocks sink superseded/stale entries to archive/; working_state rolls and expires without archiving.",
     inputSchema: {
       type: "object",
       required: ["block", "key", "content"],
       properties: {
-        block: { type: "string", enum: CORE_BLOCKS },
+        block: { type: "string", enum: ALL_HOT_BLOCKS },
         key: { type: "string", description: "Stable semantic key (e.g. nix-env, editor-choice)." },
         content: { type: "string", description: "Concise single-line fact or active decision." },
         timestamp: {
@@ -76,12 +82,12 @@ export const MCP_TOOLS = [
   {
     name: "memory_retire",
     description:
-      "Explicitly invalidate/retire an active hot memory entry and move it out of the resident layer into archive/, recompiling MEMORY.md and committing to Git.",
+      "Explicitly invalidate/retire an active hot memory entry (slow-variable blocks move to archive/; working_state discards without archiving), recompiling MEMORY.md and committing to Git.",
     inputSchema: {
       type: "object",
       required: ["key"],
       properties: {
-        block: { type: "string", enum: CORE_BLOCKS },
+        block: { type: "string", enum: ALL_HOT_BLOCKS },
         key: { type: "string" },
         reason: { type: "string", description: "Why this memory entry is no longer active." },
         timestamp: { type: "string", description: "Optional ISO-8601 retirement timestamp." },
@@ -265,10 +271,12 @@ export const MCP_RESOURCES = [
     description: "Compiled resident hot memory blocks with usage instructions.",
     mimeType: "text/markdown",
   },
-  ...CORE_BLOCKS.map((name) => ({
+  ...ALL_HOT_BLOCKS.map((name) => ({
     uri: `memory://system/${name}.md`,
     name: `Hot Block: ${name}`,
-    description: `Active resident memory block (${name}).`,
+    description: isRollingBlock(name)
+      ? `Active 72h rolling dynamic state block (${name}).`
+      : `Active resident memory block (${name}).`,
     mimeType: "text/markdown",
   })),
   ...CORE_BLOCKS.map((name) => ({
@@ -297,13 +305,15 @@ async function dispatchToolCall(name, args, { cfg, now, callSelectorApi, fetchIm
   switch (name) {
     case "memory_read_blocks": {
       const state = loadHotState(cfg.memoryDir, cfg.hot);
-      const selected = safeArgs.block ? [safeArgs.block] : CORE_BLOCKS;
+      const selected = safeArgs.block ? [safeArgs.block] : ALL_HOT_BLOCKS;
       const blocks = {};
       for (const b of selected) {
         blocks[b] = {
           meta: state.hot[b].meta,
           entries: state.hot[b].entries,
-          ...(safeArgs.include_archived ? { archived: state.archive[b].entries } : {}),
+          ...(safeArgs.include_archived && !isRollingBlock(b)
+            ? { archived: state.archive[b].entries }
+            : {}),
         };
       }
       return toolResult({ blocks });
@@ -500,11 +510,15 @@ function readResource(uri, cfg) {
       : "";
     return { contents: [{ uri, mimeType: "text/markdown", text }] };
   }
-  const match = /^memory:\/\/(system|archive)\/(profile|preferences|decisions)\.md$/.exec(uri);
+  const match =
+    /^memory:\/\/(?:(system)\/(profile|preferences|decisions|working_state)|(archive)\/(profile|preferences|decisions))\.md$/.exec(
+      uri,
+    );
   if (!match) {
     throw new MemoryError(`unknown resource URI: ${uri}`);
   }
-  const [, dir, block] = match;
+  const dir = match[1] ?? match[3];
+  const block = match[2] ?? match[4];
   const target = path.join(cfg.memoryDir, dir, `${block}.md`);
   let text;
   if (fs.existsSync(target)) {

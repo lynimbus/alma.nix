@@ -3,13 +3,14 @@
  *
  * Layout inside `memoryDir`:
  *   system/
- *     profile.md       — Long-term user persona & background (长期画像)
- *     preferences.md   — Stable communication/tooling/workflow preferences (稳定偏好)
- *     decisions.md     — Currently active decisions (当前生效决策)
+ *     profile.md        — Long-term user persona & background (长期画像)
+ *     preferences.md    — Stable communication/tooling/workflow preferences (稳定偏好)
+ *     decisions.md      — Currently active decisions (当前生效决策)
+ *     working_state.md  — Rolling 72h dynamic state (近 72 小时动态状态，低预算滚动覆写，不归档)
  *   archive/
- *     profile.md       — Superseded / retired / stale / demoted profile entries
- *     preferences.md   — Superseded / retired / stale / demoted preference entries
- *     decisions.md     — Superseded / retired / stale / demoted decision entries
+ *     profile.md        — Superseded / retired / stale / demoted profile entries
+ *     preferences.md    — Superseded / retired / stale / demoted preference entries
+ *     decisions.md      — Superseded / retired / stale / demoted decision entries
  *
  * Compiles resident `system/*.md` blocks into `MEMORY.md` with explicit natural-use
  * injection instructions and a compact progressive-disclosure archive/cold index.
@@ -30,25 +31,46 @@ import {
 } from "./utils.mjs";
 
 export const CORE_BLOCKS = ["profile", "preferences", "decisions"];
+export const ROLLING_BLOCKS = ["working_state"];
+export const ALL_HOT_BLOCKS = [...CORE_BLOCKS, ...ROLLING_BLOCKS];
+export const WORKING_STATE_BLOCK = "working_state";
+
+export function isRollingBlock(blockName) {
+  return ROLLING_BLOCKS.includes(blockName);
+}
 
 export const BLOCK_DEFINITIONS = {
   profile: {
     block: "profile",
     title: "长期画像",
+    rolling: false,
+    archive: true,
     description:
       "用户长期稳定的身份背景、主力技术栈、核心项目与生活概况；仅记录高置信度事实，变化时以新结论覆盖旧条目。",
   },
   preferences: {
     block: "preferences",
     title: "稳定偏好",
+    rolling: false,
+    archive: true,
     description:
       "用户的协作风格、表达偏好、工具链取向与长期习惯；偏好变更时直接顶掉旧条目，不堆叠矛盾规则。",
   },
   decisions: {
     block: "decisions",
     title: "当前生效决策",
+    rolling: false,
+    archive: true,
     description:
       "当前仍在执行的架构方案、技术选型、工作流约定与阶段性决策；新决策立即覆盖旧账，过时或超预算条目沉底移出常驻层。",
+  },
+  working_state: {
+    block: "working_state",
+    title: "近 72 小时动态状态",
+    rolling: true,
+    archive: false,
+    description:
+      "近 72 小时内高频推进的主线、当下卡点、近期精力与情绪基调；每次同步滚动覆写，超 72 小时自动淘汰，不进入长期归档。",
   },
 };
 
@@ -61,10 +83,19 @@ export function getBlockConfig(blockName, hotConfig = DEFAULT_HOT_CONFIG) {
   const def = BLOCK_DEFINITIONS[blockName];
   if (!def) {
     throw new MemoryValidationError(
-      `unknown memory block ${JSON.stringify(blockName)}; expected one of: ${CORE_BLOCKS.join(", ")}`,
+      `unknown memory block ${JSON.stringify(blockName)}; expected one of: ${ALL_HOT_BLOCKS.join(", ")}`,
     );
   }
   const merged = { ...DEFAULT_HOT_CONFIG, ...hotConfig };
+  if (def.rolling) {
+    return {
+      ...def,
+      limit_chars: merged.workingStateLimitChars,
+      limit_entries: merged.workingStateMaxEntries,
+      ttl_days: 0,
+      ttl_hours: merged.workingStateTtlHours,
+    };
+  }
   const limitCharsByBlock = {
     profile: merged.profileLimitChars,
     preferences: merged.preferencesLimitChars,
@@ -80,6 +111,7 @@ export function getBlockConfig(blockName, hotConfig = DEFAULT_HOT_CONFIG) {
     limit_chars: limitCharsByBlock[blockName],
     limit_entries: merged.maxEntriesPerBlock,
     ttl_days: ttlDaysByBlock[blockName],
+    ttl_hours: null,
   };
 }
 
@@ -211,7 +243,7 @@ export function parseHotBlockMarkdown(blockName, markdownText, hotConfig = DEFAU
       observed_at,
       observed_at_ms,
       content,
-      pinned,
+      pinned: defaults.rolling ? false : pinned,
       expires_at,
       source,
     });
@@ -222,6 +254,7 @@ export function parseHotBlockMarkdown(blockName, markdownText, hotConfig = DEFAU
       block: blockName,
       title: typeof meta.title === "string" && meta.title ? meta.title : defaults.title,
       tier: "hot",
+      rolling: Boolean(defaults.rolling),
       description:
         typeof meta.description === "string" && meta.description
           ? meta.description
@@ -229,6 +262,7 @@ export function parseHotBlockMarkdown(blockName, markdownText, hotConfig = DEFAU
       limit_chars: defaults.limit_chars,
       limit_entries: defaults.limit_entries,
       ttl_days: defaults.ttl_days,
+      ttl_hours: defaults.ttl_hours,
       updated_at: typeof meta.updated_at === "string" ? meta.updated_at : null,
     },
     entries,
@@ -236,6 +270,11 @@ export function parseHotBlockMarkdown(blockName, markdownText, hotConfig = DEFAU
 }
 
 export function parseArchiveBlockMarkdown(blockName, markdownText, hotConfig = DEFAULT_HOT_CONFIG) {
+  if (!CORE_BLOCKS.includes(blockName)) {
+    throw new MemoryValidationError(
+      `rolling memory block ${JSON.stringify(blockName)} does not use long-term archive`,
+    );
+  }
   const defaults = getBlockConfig(blockName, hotConfig);
   const { meta, body } = parseFrontmatter(markdownText || "");
   const entries = [];
@@ -274,7 +313,7 @@ export function parseArchiveBlockMarkdown(blockName, markdownText, hotConfig = D
 
 export function renderHotBlockBody(block) {
   if (block.entries.length === 0) {
-    return "<!-- 暂无常驻条目 -->";
+    return block.meta?.rolling ? "<!-- 暂无近 72 小时动态状态 -->" : "<!-- 暂无常驻条目 -->";
   }
   return block.entries.map((entry) => formatHotEntryLine(entry)).join("\n");
 }
@@ -284,10 +323,12 @@ export function renderHotBlockMarkdown(block) {
     block: block.meta.block,
     title: block.meta.title,
     tier: "hot",
+    mode: block.meta.rolling ? "rolling" : undefined,
     description: block.meta.description,
     limit_chars: block.meta.limit_chars,
     limit_entries: block.meta.limit_entries,
-    ttl_days: block.meta.ttl_days,
+    ttl_days: block.meta.rolling ? undefined : block.meta.ttl_days,
+    ttl_hours: block.meta.rolling ? block.meta.ttl_hours : undefined,
     updated_at: block.meta.updated_at ?? "",
   });
   return `${fm}\n\n# ${block.meta.title}\n\n${renderHotBlockBody(block)}\n`;
@@ -318,30 +359,34 @@ export function getHotArchiveDir(memoryDir) {
 export function createEmptyHotState(hotConfig = DEFAULT_HOT_CONFIG, nowIso = null) {
   const hot = {};
   const archive = {};
-  for (const name of CORE_BLOCKS) {
+  for (const name of ALL_HOT_BLOCKS) {
     const def = getBlockConfig(name, hotConfig);
     hot[name] = {
       meta: {
         block: name,
         title: def.title,
         tier: "hot",
+        rolling: Boolean(def.rolling),
         description: def.description,
         limit_chars: def.limit_chars,
         limit_entries: def.limit_entries,
         ttl_days: def.ttl_days,
+        ttl_hours: def.ttl_hours,
         updated_at: nowIso,
       },
       entries: [],
     };
-    archive[name] = {
-      meta: {
-        block: name,
-        title: `${def.title}（已沉底归档）`,
-        tier: "archive",
-        updated_at: nowIso,
-      },
-      entries: [],
-    };
+    if (!def.rolling) {
+      archive[name] = {
+        meta: {
+          block: name,
+          title: `${def.title}（已沉底归档）`,
+          tier: "archive",
+          updated_at: nowIso,
+        },
+        entries: [],
+      };
+    }
   }
   return { hot, archive };
 }
@@ -351,11 +396,13 @@ export function loadHotState(memoryDir, hotConfig = DEFAULT_HOT_CONFIG) {
   const systemDir = getHotSystemDir(memoryDir);
   const archiveDir = getHotArchiveDir(memoryDir);
 
-  for (const name of CORE_BLOCKS) {
+  for (const name of ALL_HOT_BLOCKS) {
     const hotPath = path.join(systemDir, `${name}.md`);
     if (fs.existsSync(hotPath)) {
       state.hot[name] = parseHotBlockMarkdown(name, fs.readFileSync(hotPath, "utf8"), hotConfig);
     }
+  }
+  for (const name of CORE_BLOCKS) {
     const archPath = path.join(archiveDir, `${name}.md`);
     if (fs.existsSync(archPath)) {
       state.archive[name] = parseArchiveBlockMarkdown(
@@ -375,7 +422,8 @@ export function saveHotState(memoryDir, state) {
   fs.mkdirSync(archiveDir, { recursive: true });
 
   const writtenFiles = [];
-  for (const name of CORE_BLOCKS) {
+  for (const name of ALL_HOT_BLOCKS) {
+    if (!state.hot[name]) continue;
     const hotPath = path.join(systemDir, `${name}.md`);
     const nextHot = renderHotBlockMarkdown(state.hot[name]);
     const prevHot = fs.existsSync(hotPath) ? fs.readFileSync(hotPath, "utf8") : null;
@@ -383,7 +431,8 @@ export function saveHotState(memoryDir, state) {
       atomicWriteText(hotPath, nextHot);
       writtenFiles.push(hotPath);
     }
-
+  }
+  for (const name of CORE_BLOCKS) {
     const archPath = path.join(archiveDir, `${name}.md`);
     const nextArch = renderArchiveBlockMarkdown(state.archive[name]);
     const prevArch = fs.existsSync(archPath) ? fs.readFileSync(archPath, "utf8") : null;
@@ -408,6 +457,9 @@ function sortHotEntries(entries) {
 }
 
 function archiveEntry(state, blockName, entry, retiredAt, reason) {
+  if (isRollingBlock(blockName) || !state.archive[blockName]) {
+    return;
+  }
   state.archive[blockName].entries.unshift({
     key: entry.key,
     observed_at: entry.observed_at,
@@ -427,11 +479,42 @@ function parseSupersedeTarget(rawTarget, defaultBlock) {
   if (colonIdx > 0) {
     const maybeBlock = trimmed.slice(0, colonIdx).trim();
     const maybeKey = trimmed.slice(colonIdx + 1).trim();
-    if (CORE_BLOCKS.includes(maybeBlock)) {
+    if (ALL_HOT_BLOCKS.includes(maybeBlock)) {
       return { block: maybeBlock, key: normalizeKey(maybeKey) };
     }
   }
   return { block: defaultBlock, key: normalizeKey(trimmed) };
+}
+
+function truncateEntryToCharLimit(entry, limitChars) {
+  const rendered = formatHotEntryLine(entry);
+  if (rendered.length <= limitChars) {
+    return entry;
+  }
+  const overhead = formatHotEntryLine({ ...entry, content: "" }).length;
+  const avail = limitChars - overhead;
+  if (avail <= 0) {
+    return null;
+  }
+  const truncated =
+    avail === 1 ? entry.content.slice(0, 1) : `${entry.content.slice(0, avail - 1).trimEnd()}…`;
+  return {
+    ...entry,
+    content: truncated || entry.content.slice(0, avail),
+  };
+}
+
+function serializeEntriesForDiff(entries) {
+  return JSON.stringify(
+    entries.map((e) => ({
+      key: e.key,
+      observed_at: e.observed_at,
+      content: e.content,
+      pinned: Boolean(e.pinned),
+      expires_at: e.expires_at ?? null,
+      source: e.source ?? null,
+    })),
+  );
 }
 
 function cloneHotState(state) {
@@ -440,7 +523,7 @@ function cloneHotState(state) {
 
 /**
  * Validate and normalize an incoming hot patch payload:
- *   { upserts?: [...], retire?: [...] }
+ *   { upserts?: [...], retire?: [...], working_state?: [...] | null }
  * Enforces mandatory ISO-8601 timestamps on every operation.
  */
 export function validateHotPatch(patch) {
@@ -462,11 +545,12 @@ export function validateHotPatch(patch) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
       throw new MemoryValidationError("patch.upserts item must be an object");
     }
-    if (!CORE_BLOCKS.includes(item.block)) {
+    if (!ALL_HOT_BLOCKS.includes(item.block)) {
       throw new MemoryValidationError(
-        `invalid upsert block ${JSON.stringify(item.block)}; expected one of ${CORE_BLOCKS.join(", ")}`,
+        `invalid upsert block ${JSON.stringify(item.block)}; expected one of ${ALL_HOT_BLOCKS.join(", ")}`,
       );
     }
+    const rolling = isRollingBlock(item.block);
     const key = normalizeKey(item.key);
     const content = sanitizeSingleLine(item.content);
     if (!content) {
@@ -489,7 +573,16 @@ export function validateHotPatch(patch) {
         if (typeof s !== "string" || !s.trim()) {
           throw new MemoryValidationError(`supersedes entries must be non-empty strings for key ${key}`);
         }
-        supersedes.push(s.trim());
+        const trimmed = s.trim();
+        if (rolling) {
+          const parsedTarget = parseSupersedeTarget(trimmed, item.block);
+          if (!isRollingBlock(parsedTarget.block)) {
+            throw new MemoryValidationError(
+              `rolling block ${item.block} cannot supersede slow block ${parsedTarget.block}:${parsedTarget.key}`,
+            );
+          }
+        }
+        supersedes.push(trimmed);
       }
     }
 
@@ -506,7 +599,7 @@ export function validateHotPatch(patch) {
       observed_at_ms,
       supersedes,
       expires_at,
-      pinned: Boolean(item.pinned),
+      pinned: rolling ? false : Boolean(item.pinned),
       source,
       force: Boolean(item.force),
     });
@@ -517,9 +610,9 @@ export function validateHotPatch(patch) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
       throw new MemoryValidationError("patch.retire item must be an object");
     }
-    if (item.block !== undefined && item.block !== null && !CORE_BLOCKS.includes(item.block)) {
+    if (item.block !== undefined && item.block !== null && !ALL_HOT_BLOCKS.includes(item.block)) {
       throw new MemoryValidationError(
-        `invalid retire block ${JSON.stringify(item.block)}; expected one of ${CORE_BLOCKS.join(", ")}`,
+        `invalid retire block ${JSON.stringify(item.block)}; expected one of ${ALL_HOT_BLOCKS.join(", ")}`,
       );
     }
     const key = normalizeKey(item.key);
@@ -533,7 +626,47 @@ export function validateHotPatch(patch) {
     });
   }
 
-  return { upserts, retire };
+  let working_state = null;
+  if (patch.working_state !== undefined && patch.working_state !== null) {
+    if (!Array.isArray(patch.working_state)) {
+      throw new MemoryValidationError("patch.working_state must be an array or null");
+    }
+    working_state = [];
+    for (const item of patch.working_state) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw new MemoryValidationError("patch.working_state item must be an object");
+      }
+      const key = normalizeKey(item.key);
+      const content = sanitizeSingleLine(item.content);
+      if (!content) {
+        throw new MemoryValidationError(`working_state content cannot be empty for key ${key}`);
+      }
+      const observed_at = normalizeTimestamp(item.observed_at, "observed_at");
+      const observed_at_ms = parseStrictTimestamp(observed_at, "observed_at").getTime();
+
+      let expires_at = null;
+      if (item.expires_at !== undefined && item.expires_at !== null && item.expires_at !== "") {
+        expires_at = normalizeTimestamp(item.expires_at, "expires_at");
+      }
+
+      const source =
+        typeof item.source === "string" && item.source.trim()
+          ? sanitizeSingleLine(item.source).replaceAll("]", "")
+          : null;
+
+      working_state.push({
+        key,
+        content,
+        observed_at,
+        observed_at_ms,
+        expires_at,
+        pinned: false,
+        source,
+      });
+    }
+  }
+
+  return { upserts, retire, working_state };
 }
 
 function findOldestEvictableIndex(entries) {
@@ -562,6 +695,17 @@ export function applyHotPatch(
   const nowMs = nowDt.getTime();
 
   const next = cloneHotState(initialState);
+  const emptyBaseline = createEmptyHotState(mergedConfig, null);
+  for (const name of ALL_HOT_BLOCKS) {
+    if (!next.hot[name]) {
+      next.hot[name] = emptyBaseline.hot[name];
+    }
+  }
+  const prevRollingSerialized = {};
+  for (const name of ROLLING_BLOCKS) {
+    prevRollingSerialized[name] = serializeEntriesForDiff(next.hot[name].entries);
+  }
+
   const touchedHotBlocks = new Set();
   const touchedArchiveBlocks = new Set();
 
@@ -573,27 +717,32 @@ export function applyHotPatch(
     demoted: [],
     staleIgnored: [],
     unchanged: [],
+    workingStateUpdated: false,
   };
 
   // Refresh configured limits on each block's metadata.
-  for (const name of CORE_BLOCKS) {
+  for (const name of ALL_HOT_BLOCKS) {
     const cfg = getBlockConfig(name, mergedConfig);
+    next.hot[name].meta.rolling = Boolean(cfg.rolling);
     next.hot[name].meta.limit_chars = cfg.limit_chars;
     next.hot[name].meta.limit_entries = cfg.limit_entries;
     next.hot[name].meta.ttl_days = cfg.ttl_days;
+    next.hot[name].meta.ttl_hours = cfg.ttl_hours;
   }
 
   // 1. Explicit retire / invalidation operations.
   for (const op of patch.retire) {
-    const candidateBlocks = op.block ? [op.block] : CORE_BLOCKS;
+    const candidateBlocks = op.block ? [op.block] : ALL_HOT_BLOCKS;
     for (const blockName of candidateBlocks) {
       const list = next.hot[blockName].entries;
       const idx = list.findIndex((e) => e.key === op.key);
       if (idx >= 0) {
         const [removed] = list.splice(idx, 1);
-        archiveEntry(next, blockName, removed, op.retired_at, `invalidated: ${op.reason}`);
+        if (!isRollingBlock(blockName)) {
+          archiveEntry(next, blockName, removed, op.retired_at, `invalidated: ${op.reason}`);
+          touchedArchiveBlocks.add(blockName);
+        }
         touchedHotBlocks.add(blockName);
-        touchedArchiveBlocks.add(blockName);
         summary.retired.push({ block: blockName, key: op.key, reason: op.reason });
       }
     }
@@ -601,6 +750,7 @@ export function applyHotPatch(
 
   // 2. Upserts with mandatory timestamp monotonicity & explicit override/supersedes.
   for (const op of patch.upserts) {
+    const rolling = isRollingBlock(op.block);
     const list = next.hot[op.block].entries;
     const existingIdx = list.findIndex((e) => e.key === op.key);
 
@@ -625,9 +775,9 @@ export function applyHotPatch(
         summary.unchanged.push({ block: op.block, key: op.key });
         continue;
       }
-      // Replace old conclusion directly; archive the old version when the content actually changed.
+      // Replace old conclusion directly; archive the old version only for slow-variable blocks.
       list.splice(existingIdx, 1);
-      if (existing.content !== op.content) {
+      if (!rolling && existing.content !== op.content) {
         archiveEntry(next, op.block, existing, op.observed_at, `superseded by ${op.key}`);
         touchedArchiveBlocks.add(op.block);
       }
@@ -651,15 +801,17 @@ export function applyHotPatch(
       const tIdx = targetList.findIndex((e) => e.key === target.key);
       if (tIdx >= 0) {
         const [oldEntry] = targetList.splice(tIdx, 1);
-        archiveEntry(
-          next,
-          target.block,
-          oldEntry,
-          op.observed_at,
-          `superseded by ${op.block}:${op.key}`,
-        );
+        if (!isRollingBlock(target.block)) {
+          archiveEntry(
+            next,
+            target.block,
+            oldEntry,
+            op.observed_at,
+            `superseded by ${op.block}:${op.key}`,
+          );
+          touchedArchiveBlocks.add(target.block);
+        }
         touchedHotBlocks.add(target.block);
-        touchedArchiveBlocks.add(target.block);
         summary.superseded.push({
           block: target.block,
           key: target.key,
@@ -673,33 +825,76 @@ export function applyHotPatch(
       observed_at: op.observed_at,
       observed_at_ms: op.observed_at_ms,
       content: op.content,
-      pinned: op.pinned,
+      pinned: rolling ? false : op.pinned,
       expires_at: op.expires_at,
       source: op.source,
     });
     touchedHotBlocks.add(op.block);
   }
 
-  // 3. Sort & sweep expired, stale (TTL), and per-block over-budget entries to archive/.
-  for (const blockName of CORE_BLOCKS) {
+  // 2b. Full rolling overwrite for `working_state` when supplied by distillation/sync.
+  //     Never archives displaced rolling entries and never touches slow-variable blocks.
+  if (patch.working_state !== null) {
+    const deduped = new Map();
+    for (const item of patch.working_state) {
+      const prev = deduped.get(item.key);
+      if (!prev || item.observed_at_ms >= prev.observed_at_ms) {
+        deduped.set(item.key, {
+          key: item.key,
+          observed_at: item.observed_at,
+          observed_at_ms: item.observed_at_ms,
+          content: item.content,
+          pinned: false,
+          expires_at: item.expires_at,
+          source: item.source,
+        });
+      }
+    }
+    next.hot[WORKING_STATE_BLOCK].entries = [...deduped.values()];
+  }
+
+  // 3. Sort & sweep expired, stale (TTL), and per-block over-budget entries.
+  //    Slow-variable blocks sink into archive/; rolling blocks evict without archiving.
+  for (const blockName of ALL_HOT_BLOCKS) {
     const block = next.hot[blockName];
     const cfg = getBlockConfig(blockName, mergedConfig);
+    const rolling = Boolean(cfg.rolling);
     sortHotEntries(block.entries);
 
-    // Pass 3a: explicit expires_at and block TTL sinking.
+    // Pass 3a: explicit expires_at and block TTL sinking / rolling expiry.
     const surviving = [];
     for (const entry of block.entries) {
       if (entry.expires_at) {
         const expMs = parseStrictTimestamp(entry.expires_at, "expires_at").getTime();
         if (expMs < nowMs) {
-          archiveEntry(next, blockName, entry, nowIso, `expired (${entry.expires_at})`);
+          if (!rolling) {
+            archiveEntry(next, blockName, entry, nowIso, `expired (${entry.expires_at})`);
+            touchedArchiveBlocks.add(blockName);
+          }
           touchedHotBlocks.add(blockName);
-          touchedArchiveBlocks.add(blockName);
-          summary.demoted.push({ block: blockName, key: entry.key, reason: "expired" });
+          summary.demoted.push({
+            block: blockName,
+            key: entry.key,
+            reason: "expired",
+            ...(rolling ? { archived: false } : {}),
+          });
           continue;
         }
       }
-      if (!entry.pinned && cfg.ttl_days > 0) {
+      if (rolling) {
+        if (cfg.ttl_hours > 0) {
+          const ageMs = nowMs - entry.observed_at_ms;
+          if (ageMs > cfg.ttl_hours * 3_600_000) {
+            summary.demoted.push({
+              block: blockName,
+              key: entry.key,
+              reason: `stale (>${cfg.ttl_hours}h)`,
+              archived: false,
+            });
+            continue;
+          }
+        }
+      } else if (!entry.pinned && cfg.ttl_days > 0) {
         const ageMs = nowMs - entry.observed_at_ms;
         if (ageMs > cfg.ttl_days * 86_400_000) {
           archiveEntry(next, blockName, entry, nowIso, `stale (>${cfg.ttl_days}d)`);
@@ -717,24 +912,67 @@ export function applyHotPatch(
     }
     block.entries = surviving;
 
-    // Pass 3b: per-block entry count and character budget sinking (oldest non-pinned sink first).
-    while (
-      block.entries.length > cfg.limit_entries ||
-      renderHotBlockBody(block).length > cfg.limit_chars
-    ) {
-      const evictIdx = findOldestEvictableIndex(block.entries);
-      if (evictIdx < 0) {
-        break;
+    // Pass 3b: per-block entry count and character budget enforcement.
+    if (rolling) {
+      while (
+        block.entries.length > cfg.limit_entries ||
+        (block.entries.length > 1 && renderHotBlockBody(block).length > cfg.limit_chars)
+      ) {
+        const evicted = block.entries.pop();
+        summary.demoted.push({
+          block: blockName,
+          key: evicted.key,
+          reason: "budget",
+          archived: false,
+        });
       }
-      const [evicted] = block.entries.splice(evictIdx, 1);
-      archiveEntry(next, blockName, evicted, nowIso, "demoted (budget)");
-      touchedHotBlocks.add(blockName);
-      touchedArchiveBlocks.add(blockName);
-      summary.demoted.push({ block: blockName, key: evicted.key, reason: "budget" });
+      if (block.entries.length === 1 && renderHotBlockBody(block).length > cfg.limit_chars) {
+        const trimmed = truncateEntryToCharLimit(block.entries[0], cfg.limit_chars);
+        if (trimmed) {
+          block.entries[0] = trimmed;
+        } else {
+          const [evicted] = block.entries.splice(0, 1);
+          summary.demoted.push({
+            block: blockName,
+            key: evicted.key,
+            reason: "budget",
+            archived: false,
+          });
+        }
+      }
+    } else {
+      while (
+        block.entries.length > cfg.limit_entries ||
+        renderHotBlockBody(block).length > cfg.limit_chars
+      ) {
+        const evictIdx = findOldestEvictableIndex(block.entries);
+        if (evictIdx < 0) {
+          break;
+        }
+        const [evicted] = block.entries.splice(evictIdx, 1);
+        archiveEntry(next, blockName, evicted, nowIso, "demoted (budget)");
+        touchedHotBlocks.add(blockName);
+        touchedArchiveBlocks.add(blockName);
+        summary.demoted.push({ block: blockName, key: evicted.key, reason: "budget" });
+      }
     }
   }
 
-  // 4. Global hot-layer char budget enforcement.
+  // Reconcile actual rolling-block diffs so no-op rolling overwrites stay idempotent.
+  for (const name of ROLLING_BLOCKS) {
+    const afterSerialized = serializeEntriesForDiff(next.hot[name].entries);
+    if (afterSerialized !== prevRollingSerialized[name]) {
+      touchedHotBlocks.add(name);
+      if (name === WORKING_STATE_BLOCK) {
+        summary.workingStateUpdated = true;
+      }
+    } else {
+      touchedHotBlocks.delete(name);
+    }
+  }
+
+  // 4. Global hot-layer char budget enforcement (slow-variable CORE_BLOCKS only;
+  //    working_state has its own independent 600-char budget and never affects slow blocks).
   const totalHotChars = () =>
     CORE_BLOCKS.reduce((sum, name) => sum + renderHotBlockBody(next.hot[name]).length, 0);
 
@@ -780,15 +1018,16 @@ export function compileHotMemoryMarkdown(
   const mergedConfig = { ...DEFAULT_HOT_CONFIG, ...hotConfig };
   const parts = ["# Alma Memory (Hot Layer)", "", INJECTION_INSTRUCTIONS, "", "<memory_blocks>"];
 
-  for (const blockName of CORE_BLOCKS) {
-    const block = state.hot[blockName];
+  for (const blockName of ALL_HOT_BLOCKS) {
     const cfg = getBlockConfig(blockName, mergedConfig);
+    const block = state.hot[blockName] ?? createEmptyHotState(mergedConfig, null).hot[blockName];
     const body = renderHotBlockBody(block);
     const usedChars = block.entries.length === 0 ? 0 : body.length;
     const updatedAttr = block.meta.updated_at ? ` updated_at="${block.meta.updated_at}"` : "";
+    const rollingAttrs = cfg.rolling ? ` mode="rolling" ttl_hours="${cfg.ttl_hours}"` : "";
 
     parts.push(
-      `<block name="${blockName}" title="${block.meta.title}"${updatedAttr} chars="${usedChars}/${cfg.limit_chars}">`,
+      `<block name="${blockName}" title="${block.meta.title}"${rollingAttrs}${updatedAttr} chars="${usedChars}/${cfg.limit_chars}">`,
     );
     parts.push(`<!-- ${block.meta.description} -->`);
     parts.push(body);
@@ -833,9 +1072,13 @@ export function compileHotMemoryMarkdown(
  */
 export function formatHotStateForPrompt(state) {
   const sections = [];
-  for (const blockName of CORE_BLOCKS) {
+  for (const blockName of ALL_HOT_BLOCKS) {
     const block = state.hot[blockName];
-    sections.push(`### ${blockName} (${block.meta.title})`);
+    if (!block) continue;
+    const headingSuffix = block.meta?.rolling
+      ? ` — 滚动覆写，仅保留近 ${block.meta.ttl_hours ?? DEFAULT_HOT_CONFIG.workingStateTtlHours} 小时，上限 ${block.meta.limit_chars ?? DEFAULT_HOT_CONFIG.workingStateLimitChars} 字符`
+      : "";
+    sections.push(`### ${blockName} (${block.meta.title}${headingSuffix})`);
     if (block.entries.length === 0) {
       sections.push("(empty)");
     } else {

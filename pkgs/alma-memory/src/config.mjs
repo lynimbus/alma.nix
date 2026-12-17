@@ -18,10 +18,13 @@ export const DEFAULT_HOT_CONFIG = {
   profileLimitChars: 1600,
   preferencesLimitChars: 1400,
   decisionsLimitChars: 1800,
+  workingStateLimitChars: 600,
   maxEntriesPerBlock: 20,
+  workingStateMaxEntries: 8,
   profileTtlDays: 365,
   preferencesTtlDays: 180,
   decisionsTtlDays: 30,
+  workingStateTtlHours: 72,
   gitAuthorName: "alma-memory",
   gitAuthorEmail: "alma-memory@local",
 };

@@ -28,10 +28,12 @@ import {
   rollbackMemoryToCommit,
 } from "./git-store.mjs";
 import {
-  CORE_BLOCKS,
+  ALL_HOT_BLOCKS,
+  WORKING_STATE_BLOCK,
   applyHotPatch,
   buildMigrationPatchFromLegacyMemory,
   compileHotMemoryMarkdown,
+  isRollingBlock,
   loadHotState,
   renderHotBlockBody,
   saveHotState,
@@ -198,10 +200,11 @@ export async function runDistill(
     maxMsgChars: cfg.distill.maxMsgChars,
   });
 
-  let mergedPatch = { upserts: [], retire: [] };
+  let mergedPatch = { upserts: [], retire: [], working_state: null };
   if (chunks.length > 0) {
     const patches = [];
-    let workingHot = hotStateBefore;
+    // Pre-sweep expired rolling entries before presenting current hot blocks to the LLM.
+    let workingHot = applyHotPatch(hotStateBefore, {}, { now, hotConfig: cfg.hot }).state;
     for (const chunk of chunks) {
       const patch = await callApi(chunk, workingHot, {
         apiUrl: cfg.distill.apiUrl,
@@ -209,9 +212,12 @@ export async function runDistill(
         apiKey: cfg.distill.apiKey,
         timeout: cfg.distill.timeout,
         retries: cfg.distill.retries,
+        now,
+        workingStateTtlHours: cfg.hot.workingStateTtlHours,
+        workingStateLimitChars: cfg.hot.workingStateLimitChars,
       });
       patches.push(patch);
-      // Reflect patch in-memory for subsequent chunks in the same run so keys stay consistent.
+      // Reflect patch in-memory for subsequent chunks in the same run so keys & working_state stay consistent.
       workingHot = applyHotPatch(workingHot, patch, { now, hotConfig: cfg.hot }).state;
     }
     mergedPatch = mergeHotPatches(patches);
@@ -246,7 +252,9 @@ export async function runDistill(
   }
 
   // Publish hot state whenever blocks changed, or when compiled MEMORY.md / initial MemFS doesn't exist yet.
-  const needsInit = !fs.existsSync(path.join(cfg.memoryDir, "system", "profile.md"));
+  const needsInit =
+    !fs.existsSync(path.join(cfg.memoryDir, "system", "profile.md")) ||
+    !fs.existsSync(path.join(cfg.memoryDir, "system", `${WORKING_STATE_BLOCK}.md`));
   const needsCompile = !fs.existsSync(cfg.compiledMemoryPath);
   let publish = null;
   if (changed || needsInit || needsCompile) {
@@ -712,18 +720,26 @@ export function getMemoryStatus(cfg) {
 
   const blocks = {};
   let totalHotChars = 0;
-  for (const name of CORE_BLOCKS) {
+  let workingStateChars = 0;
+  for (const name of ALL_HOT_BLOCKS) {
     const body = renderHotBlockBody(hotState.hot[name]);
     const chars = hotState.hot[name].entries.length === 0 ? 0 : body.length;
-    totalHotChars += chars;
+    const rolling = isRollingBlock(name);
+    if (rolling) {
+      workingStateChars += chars;
+    } else {
+      totalHotChars += chars;
+    }
     blocks[name] = {
       entries: hotState.hot[name].entries.length,
       limitEntries: hotState.hot[name].meta.limit_entries,
       chars,
       limitChars: hotState.hot[name].meta.limit_chars,
-      ttlDays: hotState.hot[name].meta.ttl_days,
+      ...(rolling
+        ? { mode: "rolling", ttlHours: hotState.hot[name].meta.ttl_hours }
+        : { ttlDays: hotState.hot[name].meta.ttl_days }),
       updatedAt: hotState.hot[name].meta.updated_at,
-      archivedEntries: hotState.archive[name].entries.length,
+      archivedEntries: rolling ? 0 : hotState.archive[name].entries.length,
     };
   }
 
@@ -757,6 +773,8 @@ export function getMemoryStatus(cfg) {
     hot: {
       totalChars: totalHotChars,
       maxHotChars: cfg.hot.maxHotChars,
+      workingStateChars,
+      workingStateLimitChars: cfg.hot.workingStateLimitChars,
       blocks,
       gitHead: getHeadCommit(cfg.memoryDir),
       recentCommits: getMemoryHistory(cfg.memoryDir, { limit: 5 }),

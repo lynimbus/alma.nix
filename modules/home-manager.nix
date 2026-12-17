@@ -44,10 +44,13 @@ let
           profileLimitChars
           preferencesLimitChars
           decisionsLimitChars
+          workingStateLimitChars
           maxEntriesPerBlock
+          workingStateMaxEntries
           profileTtlDays
           preferencesTtlDays
           decisionsTtlDays
+          workingStateTtlHours
           gitAuthorName
           gitAuthorEmail
           ;
@@ -340,10 +343,22 @@ in
           description = "Character budget for system/decisions.md.";
         };
 
+        workingStateLimitChars = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = 600;
+          description = "Dedicated character budget for rolling 72h system/working_state.md (independent from slow-variable maxHotChars).";
+        };
+
         maxEntriesPerBlock = lib.mkOption {
           type = lib.types.ints.positive;
           default = 20;
           description = "Maximum active entries per resident hot block before oldest entries sink to archive/.";
+        };
+
+        workingStateMaxEntries = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = 8;
+          description = "Maximum active entries in rolling system/working_state.md.";
         };
 
         profileTtlDays = lib.mkOption {
@@ -362,6 +377,12 @@ in
           type = lib.types.ints.unsigned;
           default = 30;
           description = "Staleness TTL in days for non-pinned active decision entries before sinking to archive/.";
+        };
+
+        workingStateTtlHours = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = 72;
+          description = "Rolling retention window in hours for system/working_state.md (expired entries are dropped without archiving).";
         };
 
         gitAuthorName = lib.mkOption {

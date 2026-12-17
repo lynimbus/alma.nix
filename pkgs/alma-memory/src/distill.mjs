@@ -3,14 +3,16 @@
  * Uses native Node 24 fetch with zero external runtime dependencies.
  */
 
-import { DEFAULT_API_URL, DEFAULT_MODEL } from "./config.mjs";
+import { DEFAULT_API_URL, DEFAULT_HOT_CONFIG, DEFAULT_MODEL } from "./config.mjs";
 import { MemoryError, MemoryValidationError } from "./errors.mjs";
 import { formatHotStateForPrompt, validateHotPatch } from "./hot-store.mjs";
-import { truncateText } from "./utils.mjs";
+import { formatUtcIsoSeconds, parseStrictTimestamp, truncateText } from "./utils.mjs";
 
 export const HOT_DISTILL_SYSTEM_PROMPT = `你是一个严谨的长期记忆维护器（热冷分层架构的热层维护器）。
 原始对话已经无损归档到冷层 FTS5 数据库，可随时按关键词与时间范围调取原话。
-因此你的职责不是记流水账，而是维护极薄的热层常驻记忆块（profile / preferences / decisions），严格执行「新结论直接覆盖旧账，失效条目显式退场」。
+因此你的职责不是记流水账，而是维护两类热层块：
+- 三个慢变量常驻块（profile / preferences / decisions）：严格执行「新结论直接覆盖旧账，失效条目显式退场」；
+- 一个低预算动态状态滚动块（working_state，上限 600 字符，72 小时滚动窗口）：专门记录近 72 小时的高频推进主线、当下卡点、近期精力与情绪基调；每次提炼按近 72 小时对话整体滚动覆写，过期自动淘汰，不进入长期归档。
 
 你必须返回一个严格合法的 RFC 8259 JSON 对象（不要输出 JSON 之外的任何说明文字），格式如下：
 {
@@ -33,18 +35,31 @@ export const HOT_DISTILL_SYSTEM_PROMPT = `你是一个严谨的长期记忆维�
       "reason": "简短失效原因",
       "retired_at": "ISO-8601 时间戳"
     }
+  ],
+  "working_state": [
+    {
+      "key": "简短状态键（如 mainline-alma-memory、blocker-vps、energy-mood）",
+      "content": "一句极简中文近 72 小时动态状态（禁止换行）",
+      "observed_at": "从近 72 小时对话中直接复制的 ISO-8601 时间戳",
+      "source": "可选：对话来源 thread_id/message_id"
+    }
   ]
 }
 
 铁律：
-1. 严格基于对话明确出现的事实，严禁脑补或编造。无值得写入/更新的热层变更时，返回 {"upserts": [], "retire": []}。
-2. 三块职责清晰：
+1. 严格基于对话明确出现的事实，严禁脑补或编造。无值得写入/更新的热层变更时，返回 {"upserts": [], "retire": [], "working_state": null}。
+2. 慢变量三块职责清晰（只放 upserts/retire，不要把临时近况混进来）：
    - profile：长期稳定的用户画像、背景、核心项目与主力技术栈；
    - preferences：协作风格、表达/工具链/生活稳定偏好；
    - decisions：当前仍在生效的架构/技术/工作流决策（临时调试步骤与一次性问答不要写进热层）。
-3. 显式覆盖与去重：先对照当前已有热层条目。若新结论改变了已有主题，优先复用相同 key（或在 supersedes 中列出旧 key）直接顶掉旧账；若已有条目内容已覆盖且无实质更新，不要重复输出。
-4. 强制时间戳：每条 upsert 必须带 observed_at，每条 retire 必须带 retired_at，必须取自对应消息的真实 ISO-8601 时间戳。
-5. 输出必须是严格合法 JSON，字符串内部引用请使用中文「」，严禁未转义的英文双引号或控制字符。`;
+3. 动态滚动块 working_state 规则（低预算、快变量、不归档）：
+   - 仅记录近 72 小时窗口内的三类状态：高频推进的主线、当下卡点、近期精力与情绪基调（情绪/精力仅在对话有明确信号时客观概括，无信号则不写）。
+   - 整体滚动覆写：结合「当前已有 working_state」与本次「近 72 小时内新增对话」，直接输出最新完整快照；已解决的卡点、已完结的临时事项或超过 72 小时的旧条目直接从数组中删去。
+   - 预算严格控制在 600 字符以内（建议 1~4 条，每条一句话）。若本批对话全部早于 72 小时且无近期状态变化，将 working_state 设为 null（保持现有未过期条目不变）；若近 72 小时已无任何活跃主线或卡点，可返回 []。
+   - 不要与 profile / preferences / decisions 重复，也不要把 working_state 写进 upserts。
+4. 显式覆盖与去重：先对照当前已有热层条目。若新结论改变了已有主题，优先复用相同 key（或在 supersedes 中列出旧 key）直接顶掉旧账；若已有条目内容已覆盖且无实质更新，不要重复输出。
+5. 强制时间戳：每条 upsert 与 working_state 必须带 observed_at，每条 retire 必须带 retired_at，必须取自对应消息的真实 ISO-8601 时间戳。
+6. 输出必须是严格合法 JSON，字符串内部引用请使用中文「」，严禁未转义的英文双引号或控制字符。`;
 
 export function chunkMessagesForDistill(messages, { maxInputChars = 24000, maxMsgChars = 1600 } = {}) {
   if (!messages.length) {
@@ -132,6 +147,7 @@ export function parseAndValidateDistillResponse(rawText) {
 export function mergeHotPatches(patches) {
   const upserts = [];
   const retire = [];
+  let working_state = null;
   for (const p of patches) {
     if (p.upserts?.length) {
       upserts.push(...p.upserts);
@@ -139,8 +155,11 @@ export function mergeHotPatches(patches) {
     if (p.retire?.length) {
       retire.push(...p.retire);
     }
+    if (p.working_state !== undefined && p.working_state !== null) {
+      working_state = p.working_state;
+    }
   }
-  return { upserts, retire };
+  return { upserts, retire, working_state };
 }
 
 export async function callHotDistillApi(
@@ -152,6 +171,9 @@ export async function callHotDistillApi(
     apiKey = null,
     timeout = 120,
     retries = 1,
+    now = new Date(),
+    workingStateTtlHours = DEFAULT_HOT_CONFIG.workingStateTtlHours,
+    workingStateLimitChars = DEFAULT_HOT_CONFIG.workingStateLimitChars,
     fetchImpl = fetch,
   } = {},
 ) {
@@ -160,9 +182,15 @@ export async function callHotDistillApi(
     headers.Authorization = `Bearer ${apiKey}`;
   }
 
+  const nowDt = now instanceof Date ? now : parseStrictTimestamp(String(now), "now");
+  const nowIso = formatUtcIsoSeconds(nowDt);
+  const windowCutoffIso = formatUtcIsoSeconds(
+    new Date(nowDt.getTime() - Math.max(1, Number(workingStateTtlHours) || 72) * 3_600_000),
+  );
   const currentBlocksText = hotState ? formatHotStateForPrompt(hotState) : "(empty)";
   const userPrompt =
-    `以下是当前热层常驻记忆块（供复用 key、覆盖旧结论或退场失效项）：\n\n${currentBlocksText}\n\n` +
+    `当前参考时间（UTC）：${nowIso}；working_state 滚动窗口：仅保留 ${windowCutoffIso} 之后（近 ${workingStateTtlHours} 小时）的动态状态，总字数严格不超过 ${workingStateLimitChars} 字符。\n\n` +
+    `以下是当前热层记忆块（含慢变量三块与当前 working_state，供复用 key、覆盖旧结论、退场失效项或滚动覆写 working_state）：\n\n${currentBlocksText}\n\n` +
     `以下是新增原始对话记录（含真实 ISO-8601 时间戳与 session/message 引用）：\n\n${transcript}`;
 
   const body = {

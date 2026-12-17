@@ -848,3 +848,97 @@ test("CLI sync-alma non-destructively updates ~/.config/alma/mcp.json and option
     }
   });
 });
+
+test("MCP and CLI support working_state rolling block without exposing an archive resource", async () => {
+  await withTempEnv(async ({ cfg, almaDir, stateDir }) => {
+    const now = () => new Date("2026-12-10T09:00:00Z");
+
+    // 1. MCP resources/list exposes system/working_state.md but NOT archive/working_state.md.
+    const resList = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 1, method: "resources/list" },
+      { cfg, now },
+    );
+    const uris = resList.result.resources.map((r) => r.uri);
+    assert.ok(uris.includes("memory://system/working_state.md"));
+    assert.equal(uris.includes("memory://archive/working_state.md"), false);
+
+    // 2. MCP memory_upsert + memory_read_blocks + resources/read work for working_state.
+    const upResp = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "memory_upsert",
+          arguments: {
+            block: "working_state",
+            key: "active-sprint",
+            content: "主线：验证 working_state 的 MCP 与 CLI 读写。",
+            timestamp: "2026-12-10T08:00:00Z",
+          },
+        },
+      },
+      { cfg, now },
+    );
+    assert.equal(upResp.result.structuredContent.changed, true);
+
+    const readBlocksResp = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "memory_read_blocks",
+          arguments: { block: "working_state", include_archived: true },
+        },
+      },
+      { cfg, now },
+    );
+    const wsBlock = readBlocksResp.result.structuredContent.blocks.working_state;
+    assert.equal(wsBlock.meta.rolling, true);
+    assert.equal(wsBlock.meta.limit_chars, 600);
+    assert.equal(wsBlock.meta.ttl_hours, 72);
+    assert.equal(wsBlock.entries.length, 1);
+    assert.equal(wsBlock.archived, undefined);
+
+    const readResResp = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 4, method: "resources/read", params: { uri: "memory://system/working_state.md" } },
+      { cfg, now },
+    );
+    assert.match(readResResp.result.contents[0].text, /mode: rolling/);
+    assert.match(readResResp.result.contents[0].text, /active-sprint/);
+
+    // Reading archive/working_state.md returns JSON-RPC error.
+    const badArchResp = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 5, method: "resources/read", params: { uri: "memory://archive/working_state.md" } },
+      { cfg, now },
+    );
+    assert.ok(badArchResp.error);
+
+    // 3. CLI `blocks working_state` and `status` report independent rolling budget.
+    const run = async (args) => {
+      const out = [];
+      const err = [];
+      const code = await main(
+        ["--ignore-config-file", "--alma-dir", almaDir, "--state-dir", stateDir, ...args],
+        { log: (l) => out.push(l), errorLog: (l) => err.push(l), now },
+      );
+      return { code, stdout: out.join("\n"), stderr: err.join("\n") };
+    };
+
+    const blocksRes = await run(["blocks", "working_state", "--json"]);
+    assert.equal(blocksRes.code, 0, blocksRes.stderr);
+    const blocksJson = JSON.parse(blocksRes.stdout);
+    assert.equal(blocksJson.working_state.entries.length, 1);
+
+    const statusRes = await run(["status"]);
+    assert.equal(statusRes.code, 0, statusRes.stderr);
+    const statusJson = JSON.parse(statusRes.stdout);
+    assert.equal(statusJson.hot.totalChars, 0);
+    assert.ok(statusJson.hot.workingStateChars > 0);
+    assert.equal(statusJson.hot.workingStateLimitChars, 600);
+    assert.equal(statusJson.hot.blocks.working_state.mode, "rolling");
+    assert.equal(statusJson.hot.blocks.working_state.ttlHours, 72);
+    assert.equal(statusJson.hot.blocks.working_state.archivedEntries, 0);
+  });
+});

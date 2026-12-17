@@ -11,7 +11,9 @@ import {
   compileHotMemoryMarkdown,
   createEmptyHotState,
   loadHotState,
+  parseArchiveBlockMarkdown,
   parseHotBlockMarkdown,
+  renderHotBlockBody,
   saveHotState,
 } from "../src/hot-store.mjs";
 
@@ -406,4 +408,264 @@ test("buildMigrationPatchFromLegacyMemory maps static sections and skips rolling
   assert.equal(patch.upserts[1].block, "preferences");
   assert.equal(patch.upserts[2].block, "decisions");
   assert.equal(patch.upserts.every((u) => u.observed_at === "2026-12-10T09:00:00Z"), true);
+});
+
+test("working_state rolling overwrite replaces entries without archiving, round-trips MemFS, and compiles into MEMORY.md", () => {
+  withTempDir((dir) => {
+    const base = createEmptyHotState();
+    const r1 = applyHotPatch(
+      base,
+      {
+        upserts: [
+          {
+            block: "profile",
+            key: "os",
+            content: "主力系统为 NixOS。",
+            observed_at: "2026-12-10T08:00:00Z",
+          },
+        ],
+        working_state: [
+          {
+            key: "mainline-memory",
+            content: "主线：给 alma-memory 增加 working_state 动态滚动块。",
+            observed_at: "2026-12-10T08:30:00Z",
+            source: "t1/m1",
+          },
+          {
+            key: "blocker-cron",
+            content: "卡点：待确认 alma cron update 参数格式。",
+            observed_at: "2026-12-10T08:45:00Z",
+          },
+        ],
+      },
+      { now: "2026-12-10T09:00:00Z" },
+    );
+
+    assert.equal(r1.changed, true);
+    assert.equal(r1.summary.workingStateUpdated, true);
+    assert.equal(r1.state.hot.working_state.entries.length, 2);
+    assert.equal(r1.state.archive.working_state, undefined);
+
+    // Rolling overwrite replaces previous working_state wholesale; displaced entries do NOT enter archive/.
+    const r2 = applyHotPatch(
+      r1.state,
+      {
+        working_state: [
+          {
+            key: "mainline-memory",
+            content: "主线：working_state 单元测试补齐中，准备验证 nix build。",
+            observed_at: "2026-12-11T09:00:00Z",
+            source: "t2/m4",
+          },
+          {
+            key: "energy-tone",
+            content: "状态：专注高效推进，节奏平稳。",
+            observed_at: "2026-12-11T09:10:00Z",
+          },
+        ],
+      },
+      { now: "2026-12-11T10:00:00Z" },
+    );
+
+    assert.equal(r2.changed, true);
+    assert.equal(r2.summary.workingStateUpdated, true);
+    assert.deepEqual(
+      r2.state.hot.working_state.entries.map((e) => e.key),
+      ["energy-tone", "mainline-memory"],
+    );
+    assert.equal(r2.state.archive.working_state, undefined);
+    assert.equal(r2.state.archive.profile.entries.length, 0);
+    assert.equal(r2.state.archive.preferences.entries.length, 0);
+    assert.equal(r2.state.archive.decisions.entries.length, 0);
+    // Slow-variable block stays untouched.
+    assert.equal(r2.state.hot.profile.entries.length, 1);
+
+    // Idempotent rolling overwrite with identical snapshot marks changed=false.
+    const rNoop = applyHotPatch(
+      r2.state,
+      {
+        working_state: [
+          {
+            key: "mainline-memory",
+            content: "主线：working_state 单元测试补齐中，准备验证 nix build。",
+            observed_at: "2026-12-11T09:00:00Z",
+            source: "t2/m4",
+          },
+          {
+            key: "energy-tone",
+            content: "状态：专注高效推进，节奏平稳。",
+            observed_at: "2026-12-11T09:10:00Z",
+          },
+        ],
+      },
+      { now: "2026-12-11T11:00:00Z" },
+    );
+    assert.equal(rNoop.changed, false);
+    assert.equal(rNoop.summary.workingStateUpdated, false);
+
+    // Round-trip saveHotState / loadHotState writes system/working_state.md and NEVER archive/working_state.md.
+    saveHotState(dir, r2.state);
+    assert.equal(fs.existsSync(path.join(dir, "system", "working_state.md")), true);
+    assert.equal(fs.existsSync(path.join(dir, "archive", "working_state.md")), false);
+
+    const reloaded = loadHotState(dir);
+    assert.equal(reloaded.hot.working_state.meta.rolling, true);
+    assert.equal(reloaded.hot.working_state.meta.ttl_hours, 72);
+    assert.equal(reloaded.hot.working_state.meta.limit_chars, 600);
+    assert.equal(reloaded.hot.working_state.entries.length, 2);
+    assert.equal(reloaded.hot.working_state.entries[1].source, "t2/m4");
+
+    // Compiled MEMORY.md renders working_state block with rolling metadata and excludes it from archive index.
+    const compiled = compileHotMemoryMarkdown(reloaded);
+    assert.match(compiled, /<block name="working_state" title="近 72 小时动态状态" mode="rolling" ttl_hours="72"[^>]*chars="\d+\/600">/);
+    assert.match(compiled, /working_state 单元测试补齐中/);
+    assert.doesNotMatch(compiled, /archive\/working_state\.md/);
+  });
+});
+
+test("working_state auto-evicts entries older than 72h, enforces 600-char cap, and never affects slow-variable blocks", () => {
+  const hotConfig = {
+    maxHotChars: 170,
+    profileLimitChars: 200,
+    preferencesLimitChars: 200,
+    decisionsLimitChars: 200,
+    workingStateLimitChars: 600,
+    workingStateTtlHours: 72,
+    workingStateMaxEntries: 8,
+    maxEntriesPerBlock: 10,
+    profileTtlDays: 365,
+    preferencesTtlDays: 180,
+    decisionsTtlDays: 30,
+  };
+
+  const base = createEmptyHotState(hotConfig);
+  const r1 = applyHotPatch(
+    base,
+    {
+      upserts: [
+        {
+          block: "profile",
+          key: "p1",
+          content: "NixOS 开发者。",
+          observed_at: "2026-12-01T00:00:00Z",
+        },
+        {
+          block: "preferences",
+          key: "pref1",
+          content: "偏好简洁直给。",
+          observed_at: "2026-12-05T00:00:00Z",
+        },
+        {
+          block: "decisions",
+          key: "d1",
+          content: "零外部依赖。",
+          observed_at: "2026-12-10T00:00:00Z",
+        },
+      ],
+      working_state: [
+        {
+          key: "expired-73h",
+          content: "这条超过 72 小时应当在写入时就被淘汰且不入归档。",
+          observed_at: "2026-12-07T08:00:00Z",
+        },
+        {
+          key: "ws-old",
+          content: `较早主线：${"推进架构改造与测试验证。".repeat(18)}`,
+          observed_at: "2026-12-09T12:00:00Z",
+        },
+        {
+          key: "ws-mid",
+          content: `中期状态：${"排查构建脚本与配置文件。".repeat(18)}`,
+          observed_at: "2026-12-10T04:00:00Z",
+        },
+        {
+          key: "ws-new",
+          content: `最新主线：${"完成动态状态滚动块上线前验证。".repeat(18)}`,
+          observed_at: "2026-12-10T08:30:00Z",
+        },
+      ],
+    },
+    { now: "2026-12-10T09:00:00Z", hotConfig },
+  );
+
+  // working_state obeys <= 600 chars, drops >72h and oldest over-budget entries, and NEVER archives them.
+  assert.ok(renderHotBlockBody(r1.state.hot.working_state).length <= 600);
+  const wsKeys = r1.state.hot.working_state.entries.map((e) => e.key);
+  assert.ok(wsKeys.includes("ws-new"));
+  assert.equal(wsKeys.includes("expired-73h"), false);
+  assert.equal(wsKeys.includes("ws-old"), false);
+  assert.ok(
+    r1.summary.demoted.some((d) => d.block === "working_state" && d.key === "expired-73h" && d.archived === false),
+  );
+  assert.ok(
+    r1.summary.demoted.some((d) => d.block === "working_state" && d.key === "ws-old" && d.archived === false),
+  );
+
+  // Slow-variable blocks are completely unaffected by working_state's chars even under tight maxHotChars=170.
+  assert.equal(r1.state.hot.profile.entries.length, 1);
+  assert.equal(r1.state.hot.preferences.entries.length, 1);
+  assert.equal(r1.state.hot.decisions.entries.length, 1);
+  assert.equal(r1.state.archive.decisions.entries.length, 0);
+
+  // Single oversized entry is truncated cleanly to <= 600 chars instead of overflowing or vanishing.
+  const rSingle = applyHotPatch(
+    r1.state,
+    {
+      working_state: [
+        {
+          key: "huge-entry",
+          content: "超长动态状态记录".repeat(120),
+          observed_at: "2026-12-10T08:50:00Z",
+        },
+      ],
+    },
+    { now: "2026-12-10T09:00:00Z", hotConfig },
+  );
+  assert.equal(rSingle.state.hot.working_state.entries.length, 1);
+  assert.ok(renderHotBlockBody(rSingle.state.hot.working_state).length <= 600);
+  assert.match(rSingle.state.hot.working_state.entries[0].content, /…$/);
+
+  // Advancing > 72 hours later with an empty sweep auto-evicts working_state completely without archiving.
+  const rExpired = applyHotPatch(
+    rSingle.state,
+    { upserts: [], retire: [] },
+    { now: "2026-12-13T10:00:00Z", hotConfig },
+  );
+  assert.equal(rExpired.changed, true);
+  assert.equal(rExpired.summary.workingStateUpdated, true);
+  assert.equal(rExpired.state.hot.working_state.entries.length, 0);
+  assert.equal(rExpired.state.archive.working_state, undefined);
+  assert.equal(rExpired.state.hot.decisions.entries.length, 1);
+});
+
+test("working_state validation rejects malformed payloads, missing timestamps, archiving, and superseding slow blocks", () => {
+  const base = createEmptyHotState();
+
+  assert.throws(
+    () => applyHotPatch(base, { working_state: "not-an-array" }),
+    MemoryValidationError,
+  );
+  assert.throws(
+    () => applyHotPatch(base, { working_state: [{ key: "k1", content: "无时间戳" }] }),
+    MemoryValidationError,
+  );
+  assert.throws(
+    () =>
+      applyHotPatch(base, {
+        upserts: [
+          {
+            block: "working_state",
+            key: "ws1",
+            content: "尝试跨块覆盖慢变量决策",
+            observed_at: "2026-12-10T09:00:00Z",
+            supersedes: ["decisions:d1"],
+          },
+        ],
+      }),
+    MemoryValidationError,
+  );
+  assert.throws(
+    () => parseArchiveBlockMarkdown("working_state", "---\nblock: working_state\n---\n"),
+    MemoryValidationError,
+  );
 });

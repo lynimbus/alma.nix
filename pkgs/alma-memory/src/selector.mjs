@@ -268,6 +268,26 @@ function buildCompactOverviewText(selectedEntries, { candidateCount, query, sour
   return `${header}\n${bullets.join("\n")}`;
 }
 
+function lookupHitConflict(hit, supersededSources) {
+  if (!supersededSources || !hit?.session_id || !hit?.match?.message_id) {
+    return null;
+  }
+  const composite = `${hit.session_id}/${hit.match.message_id}`;
+  const info =
+    supersededSources.bySessionMsg?.get(composite) ??
+    supersededSources.byExactSource?.get(composite) ??
+    null;
+  if (!info) {
+    return null;
+  }
+  return {
+    status: info.validity_status,
+    memory_key: `${info.block}:${info.key}`,
+    valid_until: info.valid_until ?? null,
+    superseded_by: info.superseded_by ?? null,
+  };
+}
+
 function formatResultHits(selectedEntries, { summaryOnly = false } = {}) {
   return selectedEntries.map(({ hit, selection }) => {
     const base = {
@@ -276,6 +296,7 @@ function formatResultHits(selectedEntries, { summaryOnly = false } = {}) {
       session_title: hit.session_title,
       ...(hit.project ? { project: hit.project } : {}),
       ...(hit.git_branch ? { git_branch: hit.git_branch } : {}),
+      ...(hit.conflict ? { conflict: hit.conflict } : {}),
       selection,
       match: hit.match,
     };
@@ -298,10 +319,13 @@ export function formatColdHitAsMemory(hit, selection = null) {
   const title = rawTitle.length > 60 ? `${rawTitle.slice(0, 57).trimEnd()}...` : rawTitle;
   const body = sanitizeSingleLine(selection?.summary || hit.match?.content || "");
   const clippedBody = body.length > 320 ? `${body.slice(0, 317).trimEnd()}...` : body;
+  const conflictPrefix = hit.conflict
+    ? `[历史旧记录·已于 ${shortDate(hit.conflict.valid_until) || "后续"} 由 ${hit.conflict.superseded_by || hit.conflict.memory_key} 更替] `
+    : "";
   const anchor = `session=${hit.session_id}, msg=${hit.match?.message_id ?? "unknown"}`;
   return {
     id,
-    content: `[cold/${hit.source} | ${date} | ${title}] ${clippedBody} (${anchor})`,
+    content: `[cold/${hit.source} | ${date} | ${title}] ${conflictPrefix}${clippedBody} (${anchor})`,
     tier: "cold",
     source: hit.source,
     session_id: hit.session_id,
@@ -309,6 +333,7 @@ export function formatColdHitAsMemory(hit, selection = null) {
     message_id: hit.match?.message_id ?? "",
     timestamp: hit.match?.created_at ?? "",
     score: selection?.score ?? null,
+    ...(hit.conflict ? { conflict: hit.conflict } : {}),
     ...(selection?.reason ? { reason: selection.reason } : {}),
   };
 }
@@ -320,22 +345,44 @@ export function formatColdHitAsMemory(hit, selection = null) {
 export function formatStructuredMemoryItem(mem, score = null) {
   const tier = mem.tier || "hot";
   const block = mem.block || "memory";
-  const date = shortDate(mem.observed_at) || "unknown-date";
+  const validFrom = mem.valid_from || mem.observed_at || "";
+  const validUntil = mem.valid_until ?? mem.retired_at ?? null;
+  const validityStatus =
+    mem.validity_status || (mem.retired_at ? "retired" : "active");
+  const date = shortDate(validFrom || mem.observed_at) || "unknown-date";
   const key = sanitizeSingleLine(mem.key || mem.id || "");
   const body = sanitizeSingleLine(mem.content || "");
   const clippedBody = body.length > 320 ? `${body.slice(0, 317).trimEnd()}...` : body;
-  const retiredNote =
-    mem.retired_at || mem.reason
-      ? ` [retired${mem.retired_at ? ` ${shortDate(mem.retired_at) || mem.retired_at}` : ""}${mem.reason ? `: ${sanitizeSingleLine(mem.reason)}` : ""}]`
-      : "";
+
+  let temporalNote = "";
+  if (
+    validityStatus === "superseded" ||
+    validityStatus === "retired" ||
+    validityStatus === "expired"
+  ) {
+    const untilDate = shortDate(validUntil) || validUntil || "ended";
+    const detail = mem.superseded_by
+      ? ` -> superseded by ${sanitizeSingleLine(mem.superseded_by)}`
+      : mem.reason
+        ? `: ${sanitizeSingleLine(mem.reason)}`
+        : "";
+    temporalNote = ` [valid ${date}..${untilDate}${detail}]`;
+  } else if (validUntil) {
+    temporalNote = ` [valid until ${shortDate(validUntil) || validUntil}]`;
+  }
+
   return {
     id: String(mem.id),
-    content: `[${tier}/${block} | ${date}${key ? ` | ${key}` : ""}] ${clippedBody}${retiredNote}`,
+    content: `[${tier}/${block} | ${date}${key ? ` | ${key}` : ""}] ${clippedBody}${temporalNote}`,
     tier,
     block,
     key,
     source: mem.source || "alma-memory",
     timestamp: mem.observed_at || "",
+    valid_from: validFrom,
+    valid_until: validUntil,
+    validity_status: validityStatus,
+    ...(mem.superseded_by ? { superseded_by: mem.superseded_by } : {}),
     score,
   };
 }
@@ -343,10 +390,19 @@ export function formatStructuredMemoryItem(mem, score = null) {
 /**
  * Score and filter structured memories (hot / archive / obelisk) against a query
  * so only genuinely relevant curated memories enter Alma's `memories` array.
+ * Enforces conflict isolation by default (skipping superseded/retired/expired entries
+ * and deduplicating active keys across tiers).
  */
 export function selectRelevantStructuredMemories(
   structuredMemories,
-  { query = "", contextHint = "", minScore = DEFAULT_COLD_SELECTOR_CONFIG.minScore, maxItems = 5 } = {},
+  {
+    query = "",
+    contextHint = "",
+    minScore = DEFAULT_COLD_SELECTOR_CONFIG.minScore,
+    maxItems = 5,
+    allowEmptyQuery = false,
+    includeSuperseded = false,
+  } = {},
 ) {
   if (!Array.isArray(structuredMemories) || structuredMemories.length === 0) {
     return [];
@@ -358,7 +414,8 @@ export function selectRelevantStructuredMemories(
   }
 
   const { phrases, concepts } = extractQueryTerms(cleanQuery, cleanHint);
-  if (concepts.length === 0 && phrases.length === 0) {
+  const hasQuerySignal = concepts.length > 0 || phrases.length > 0;
+  if (!hasQuerySignal && !allowEmptyQuery) {
     return [];
   }
   const combinedQuery = [cleanQuery, cleanHint].filter(Boolean).join(" ");
@@ -368,51 +425,87 @@ export function selectRelevantStructuredMemories(
 
   const scored = [];
   for (const mem of structuredMemories) {
+    const status = mem.validity_status || (mem.retired_at ? "retired" : "active");
+    if (
+      !includeSuperseded &&
+      !allowEmptyQuery &&
+      (status === "superseded" || status === "retired" || status === "expired")
+    ) {
+      continue;
+    }
+
     const cleanedContent = stripSystemWrappers(String(mem.content || ""));
     if (!cleanedContent) {
       continue;
     }
-    const contentLower = cleanedContent.toLowerCase();
-    const keyLower = String(mem.key || "").toLowerCase();
-    const blockLower = String(mem.block || "").toLowerCase();
-    const headerText = `${keyLower} ${blockLower}`.trim();
 
-    const evalRes = evaluateConceptMatch(cleanedContent, headerText, combinedQuery, {
-      relaxed: concepts.length >= 2,
-    });
+    let score = 0;
+    if (hasQuerySignal) {
+      const contentLower = cleanedContent.toLowerCase();
+      const keyLower = String(mem.key || "").toLowerCase();
+      const blockLower = String(mem.block || "").toLowerCase();
+      const headerText = `${keyLower} ${blockLower}`.trim();
 
-    let phraseHit = false;
-    for (const phrase of phrases) {
-      if (contentLower.includes(phrase) || keyLower.includes(phrase)) {
-        phraseHit = true;
-        break;
+      const evalRes = evaluateConceptMatch(cleanedContent, headerText, combinedQuery, {
+        relaxed: concepts.length >= 2,
+      });
+
+      let phraseHit = false;
+      for (const phrase of phrases) {
+        if (contentLower.includes(phrase) || keyLower.includes(phrase)) {
+          phraseHit = true;
+          break;
+        }
       }
-    }
 
-    if (!evalRes.passed && !phraseHit) {
-      continue;
-    }
+      if (!evalRes.passed && !phraseHit) {
+        continue;
+      }
 
-    let score = Math.min(1, evalRes.matchedConcepts / denom) * 0.72;
-    if (phraseHit) score += 0.18;
-    if (evalRes.titleHit) score += 0.1;
-    if (mem.tier === "hot") score += 0.04;
+      score = Math.min(1, evalRes.matchedConcepts / denom) * 0.72;
+      if (phraseHit) score += 0.18;
+      if (evalRes.titleHit) score += 0.1;
+      if (mem.tier === "hot") score += 0.04;
+      if (status === "superseded" || status === "retired" || status === "expired") {
+        score = Math.max(0.05, score - 0.18);
+      }
+    } else {
+      // Point-in-time (`as_of`) structured memory recall without keywords.
+      score = mem.tier === "hot" ? 0.88 : 0.78;
+    }
 
     const rounded = Math.round(Math.min(1, Math.max(0, score)) * 100) / 100;
-    if (rounded < safeMin) {
+    if (hasQuerySignal && rounded < safeMin) {
       continue;
     }
     scored.push({
       item: formatStructuredMemoryItem({ ...mem, content: cleanedContent }, rounded),
       score: rounded,
-      tsMs: toTimestampMs(mem.observed_at) ?? 0,
+      tierRank: mem.tier === "hot" ? 3 : mem.tier === "archive" ? 2 : 1,
+      tsMs: toTimestampMs(mem.valid_from || mem.observed_at) ?? 0,
     });
   }
 
   scored.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
+    if (b.tierRank !== a.tierRank) return b.tierRank - a.tierRank;
     return b.tsMs - a.tsMs;
   });
+
+  if (!includeSuperseded) {
+    const seenBlockKeys = new Set();
+    const deduped = [];
+    for (const entry of scored) {
+      const bk = `${entry.item.block}:${entry.item.key}`;
+      if (entry.item.key && seenBlockKeys.has(bk)) {
+        continue;
+      }
+      if (entry.item.key) seenBlockKeys.add(bk);
+      deduped.push(entry.item);
+      if (deduped.length >= safeMax) break;
+    }
+    return deduped;
+  }
 
   return scored.slice(0, safeMax).map((s) => s.item);
 }
@@ -491,6 +584,7 @@ export function selectColdHitsHeuristic(
     excludeMessageIds = [],
     summaryOnly = false,
     overlapWindow = 2,
+    supersededSources = null,
     now = new Date(),
   } = {},
 ) {
@@ -521,7 +615,9 @@ export function selectColdHitsHeuristic(
 
   const nowMs = now instanceof Date ? now.getTime() : Date.now();
   const scored = manifest.map((item, idx) => {
-    const hit = hitById.get(item.id);
+    const rawHit = hitById.get(item.id);
+    const conflict = lookupHitConflict(rawHit, supersededSources);
+    const hit = conflict ? { ...rawHit, conflict } : rawHit;
     const contentText = String(hit.match?.content || "");
     const titleText = String(hit.session_title || "");
     const contentLower = contentText.toLowerCase();
@@ -600,6 +696,10 @@ export function selectColdHitsHeuristic(
       score = Math.max(0.3, 0.9 - Math.min(0.55, ageDays / 365));
     }
 
+    if (conflict) {
+      score = Math.max(0, score - 0.28);
+    }
+
     const roundedScore = Math.round(Math.min(1, Math.max(0, score)) * 100) / 100;
     const uniqueMatched = [...new Set(matchedTerms)].slice(0, 4);
 
@@ -614,6 +714,9 @@ export function selectColdHitsHeuristic(
       reason = `命中关键词「${uniqueMatched.join("、")}」${extraText}，来源 ${item.source}`;
     } else {
       reason = `弱相关候选（来源 ${item.source}）`;
+    }
+    if (conflict) {
+      reason += `（注意：关联旧结论已于 ${shortDate(conflict.valid_until) || "后续"} 失效/被 ${conflict.superseded_by || conflict.memory_key} 更替）`;
     }
 
     return {
@@ -875,6 +978,7 @@ export async function selectRelevantColdHits(
     apiKey = null,
     timeout = DEFAULT_COLD_SELECTOR_CONFIG.timeout,
     strictLlm = false,
+    supersededSources = null,
     callSelectorApi = callColdMemorySelectorApi,
     fetchImpl = fetch,
     now = new Date(),
@@ -907,15 +1011,21 @@ export async function selectRelevantColdHits(
       snippetChars,
       excludeMessageIds,
     });
-    const kept = manifest.slice(0, safeMaxSelected).map((item) => ({
-      id: item.id,
-      hit: hitById.get(item.id),
-      selection: {
-        score: null,
-        reason: "相关性筛选已关闭，按原始检索顺序返回",
-        summary: item.snippet,
-      },
-    }));
+    const kept = manifest.slice(0, safeMaxSelected).map((item) => {
+      const rawHit = hitById.get(item.id);
+      const conflict = lookupHitConflict(rawHit, supersededSources);
+      return {
+        id: item.id,
+        hit: conflict ? { ...rawHit, conflict } : rawHit,
+        selection: {
+          score: null,
+          reason: conflict
+            ? `相关性筛选已关闭，按原始检索顺序返回（注意：关联旧结论已由 ${conflict.superseded_by || conflict.memory_key} 更替）`
+            : "相关性筛选已关闭，按原始检索顺序返回",
+          summary: item.snippet,
+        },
+      };
+    });
     const outHits = formatResultHits(kept, { summaryOnly });
     const memories = kept.map(({ hit, selection }) => formatColdHitAsMemory(hit, selection));
     const sources = countSourceDistribution(outHits);
@@ -952,6 +1062,7 @@ export async function selectRelevantColdHits(
       snippetChars,
       excludeMessageIds,
       summaryOnly,
+      supersededSources,
       now,
     });
   }
@@ -995,12 +1106,16 @@ export async function selectRelevantColdHits(
 
     const selectedEntries = llmResult.selected.map((s) => {
       const m = manifestById.get(s.id);
+      const rawHit = hitById.get(s.id);
+      const conflict = lookupHitConflict(rawHit, supersededSources);
       return {
         id: s.id,
-        hit: hitById.get(s.id),
+        hit: conflict ? { ...rawHit, conflict } : rawHit,
         selection: {
           score: s.relevance,
-          reason: s.reason || "语义相关",
+          reason: conflict
+            ? `${s.reason || "语义相关"}（注意：关联旧结论已由 ${conflict.superseded_by || conflict.memory_key} 更替）`
+            : s.reason || "语义相关",
           summary: s.summary || m?.snippet || "",
         },
       };
@@ -1046,6 +1161,7 @@ export async function selectRelevantColdHits(
       snippetChars,
       excludeMessageIds,
       summaryOnly,
+      supersededSources,
       now,
     });
     fallbackResult.selector.fallback = true;
@@ -1071,7 +1187,7 @@ export async function searchColdWithSelector(obeliskApi, query, cfg, opts = {}) 
   const fetchLimit = !enabled || mode === "off" ? (opts.limit ?? 10) : maxCandidates;
   const trimmedQuery = String(query ?? "").trim();
   const hasExplicitFilter = Boolean(
-    opts.since || opts.until || opts.sessionId || opts.role || opts.source,
+    opts.since || opts.until || opts.asOf || opts.sessionId || opts.role || opts.source || opts.project || opts.file,
   );
 
   if (opts.requireQueryOrFilter && !trimmedQuery && !hasExplicitFilter) {
@@ -1089,6 +1205,9 @@ export async function searchColdWithSelector(obeliskApi, query, cfg, opts = {}) 
   if (
     trimmedQuery &&
     !opts.rawFts &&
+    !opts.file &&
+    !opts.project &&
+    !opts.asOf &&
     isLowInformationQuery(trimmedQuery) &&
     (!trimmedContext || isLowInformationQuery(trimmedContext))
   ) {
@@ -1100,18 +1219,26 @@ export async function searchColdWithSelector(obeliskApi, query, cfg, opts = {}) 
     });
   }
 
+  const effectiveUntil = opts.until ?? opts.asOf ?? null;
   const rawHits = obeliskApi.search(query ?? "", {
     since: opts.since,
-    until: opts.until,
+    until: effectiveUntil,
     sessionId: opts.sessionId,
     role: opts.role,
     source: opts.source,
+    project: opts.project,
+    file: opts.file,
     before: opts.before ?? cfg?.cold?.contextBefore ?? 2,
     after: opts.after ?? cfg?.cold?.contextAfter ?? 2,
     limit: fetchLimit,
     includeObelisk: opts.includeObelisk,
     rawFts: Boolean(opts.rawFts),
   });
+
+  const supersededSources =
+    !opts.includeSuperseded && !opts.asOf && typeof obeliskApi.supersededSources === "function"
+      ? obeliskApi.supersededSources()
+      : null;
 
   const effectiveTimeout = opts.selectorTimeout ?? selCfg.timeout ?? DEFAULT_COLD_SELECTOR_CONFIG.timeout;
   const result = await selectRelevantColdHits(rawHits, {
@@ -1130,6 +1257,7 @@ export async function searchColdWithSelector(obeliskApi, query, cfg, opts = {}) 
     apiKey: selCfg.apiKey ?? cfg?.distill?.apiKey ?? null,
     timeout: effectiveTimeout,
     strictLlm: Boolean(opts.strictLlm),
+    supersededSources,
     callSelectorApi: opts.callSelectorApi,
     fetchImpl: opts.fetchImpl,
     now: opts.now,
@@ -1137,25 +1265,35 @@ export async function searchColdWithSelector(obeliskApi, query, cfg, opts = {}) 
 
   const shouldIncludeStructured =
     Boolean(opts.includeMemories) &&
-    trimmedQuery.length > 0 &&
+    (trimmedQuery.length > 0 || Boolean(opts.asOf)) &&
     !opts.sessionId &&
     !opts.role &&
-    !opts.since &&
-    !opts.until &&
-    !opts.source &&
+    !opts.file &&
     typeof obeliskApi.memories === "function";
 
   if (shouldIncludeStructured) {
+    const sourceStr = opts.source ? String(opts.source).trim() : "";
+    const memTier = sourceStr.startsWith("obelisk") ? "obelisk" : null;
+    const memIncludeObelisk = sourceStr === "alma" ? false : opts.includeObelisk;
+
     const rawStructured = obeliskApi.memories({
+      tier: memTier,
       query: trimmedQuery,
+      activeOnly: !opts.includeSuperseded && !opts.asOf,
+      asOf: opts.asOf ?? null,
+      since: opts.since ?? null,
+      until: opts.until ?? null,
+      now: opts.now ?? new Date(),
       limit: Math.max(10, effectiveMaxSelected * 2),
-      includeObelisk: opts.includeObelisk,
+      includeObelisk: memIncludeObelisk,
     });
     const relevantStructured = selectRelevantStructuredMemories(rawStructured, {
       query: trimmedQuery,
       contextHint: opts.contextHint ?? "",
       minScore: opts.minScore ?? selCfg.minScore ?? DEFAULT_COLD_SELECTOR_CONFIG.minScore,
       maxItems: effectiveMaxSelected,
+      allowEmptyQuery: Boolean(opts.asOf),
+      includeSuperseded: Boolean(opts.includeSuperseded),
     });
     if (relevantStructured.length > 0) {
       const seenIds = new Set();

@@ -27,6 +27,7 @@ import {
   normalizeKey,
   normalizeTimestamp,
   parseStrictTimestamp,
+  parseTimeBoundMs,
   sanitizeSingleLine,
 } from "./utils.mjs";
 
@@ -74,7 +75,7 @@ export const BLOCK_DEFINITIONS = {
   },
 };
 
-export const INJECTION_INSTRUCTIONS = `> 使用说明：以下记忆块为背景参考，**仅在与当前对话主题直接相关时自然使用**。不要生硬提及“我记得/记忆中写着”，不要在无关话题中强行套用或复述；若用户当下表述与记忆冲突，以用户当前最新说法为准。需要查证历史细节或原话时，请调用冷层检索工具（\`memory_search\` / \`memory_context\`）按关键词和时间范围调取原文，不要凭记忆猜测。`;
+export const INJECTION_INSTRUCTIONS = `> 使用说明：以下记忆块为背景参考，**仅在与当前对话主题直接相关时自然使用**。不要生硬提及“我记得/记忆中写着”，不要在无关话题中强行套用或复述；若用户当下表述与记忆冲突，以用户当前最新说法为准。需要查证历史细节、某个历史时点有效结论或原话时，请调用冷层检索/直查工具（\`memory_search\` / \`memory_context\` / \`memory_fs\`）按关键词、文件路径与时间范围调取原文，不要凭记忆猜测。`;
 
 // Eviction priority when global hot budget is exceeded: decisions sink first, profile last.
 const GLOBAL_EVICTION_ORDER = ["decisions", "preferences", "profile"];
@@ -161,9 +162,10 @@ function stripTrailingTags(rawContent) {
   let content = rawContent.trim();
   let source = null;
   let expires_at = null;
+  let valid_from = null;
   let pinned = false;
 
-  // Parse trailing deterministic tags right-to-left: [src:...], [exp:...], [pinned]
+  // Parse trailing deterministic tags right-to-left: [src:...], [exp:...], [from:...], [pinned]
   let changed = true;
   while (changed) {
     changed = false;
@@ -181,6 +183,13 @@ function stripTrailingTags(rawContent) {
       changed = true;
       continue;
     }
+    const fromMatch = /\s+`\[from:([^\]]+)\]`$/.exec(content);
+    if (fromMatch && valid_from === null) {
+      valid_from = normalizeTimestamp(fromMatch[1].trim(), "valid_from");
+      content = content.slice(0, fromMatch.index).trimEnd();
+      changed = true;
+      continue;
+    }
     const pinMatch = /\s+`\[pinned\]`$/.exec(content);
     if (pinMatch && !pinned) {
       pinned = true;
@@ -189,13 +198,16 @@ function stripTrailingTags(rawContent) {
     }
   }
 
-  return { content: content.trim(), pinned, expires_at, source };
+  return { content: content.trim(), pinned, valid_from, expires_at, source };
 }
 
 export function formatHotEntryLine(entry) {
   const tags = [];
   if (entry.pinned) {
     tags.push("`[pinned]`");
+  }
+  if (entry.valid_from && entry.valid_from !== entry.observed_at) {
+    tags.push(`\`[from:${entry.valid_from}]\``);
   }
   if (entry.expires_at) {
     tags.push(`\`[exp:${entry.expires_at}]\``);
@@ -208,14 +220,21 @@ export function formatHotEntryLine(entry) {
 }
 
 export function formatArchiveEntryLine(entry) {
-  const suffix = entry.source ? ` \`[src:${entry.source}]\`` : "";
+  const tags = [];
+  if (entry.valid_from && entry.valid_from !== entry.observed_at) {
+    tags.push(`\`[from:${entry.valid_from}]\``);
+  }
+  if (entry.source) {
+    tags.push(`\`[src:${entry.source}]\``);
+  }
+  const suffix = tags.length > 0 ? ` ${tags.join(" ")}` : "";
   const reason = sanitizeSingleLine(entry.reason || "retired");
   return `- \`[${entry.key}]\` (${entry.observed_at} -> retired ${entry.retired_at} | ${reason}) ${entry.content}${suffix}`;
 }
 
 const HOT_LINE_RE = /^-\s+`\[([^\]]+)\]`\s+\(([^)]+)\)\s+(.+)$/;
 const ARCHIVE_LINE_RE =
-  /^-\s+`\[([^\]]+)\]`\s+\(([^\s)]+)\s+->\s+retired\s+([^\s|)]+)\s*\|\s*([^)]+)\)\s+(.+)$/;
+  /^-\s+`\[([^\]]+)\]`\s+\(([^\s)]+)\s+->\s+retired\s+([^\s|)]+)\s*\|\s*((?:[^()]|\([^()]*\))+)\)\s+(.+)$/;
 
 export function parseHotBlockMarkdown(blockName, markdownText, hotConfig = DEFAULT_HOT_CONFIG) {
   const defaults = getBlockConfig(blockName, hotConfig);
@@ -234,7 +253,7 @@ export function parseHotBlockMarkdown(blockName, markdownText, hotConfig = DEFAU
     const key = normalizeKey(match[1]);
     const observed_at = normalizeTimestamp(match[2], "observed_at");
     const observed_at_ms = parseStrictTimestamp(observed_at, "observed_at").getTime();
-    const { content, pinned, expires_at, source } = stripTrailingTags(match[3]);
+    const { content, pinned, valid_from, expires_at, source } = stripTrailingTags(match[3]);
     if (!content) {
       throw new MemoryValidationError(`empty content in ${blockName}.md for key ${key}`);
     }
@@ -242,6 +261,7 @@ export function parseHotBlockMarkdown(blockName, markdownText, hotConfig = DEFAU
       key,
       observed_at,
       observed_at_ms,
+      valid_from: valid_from ?? observed_at,
       content,
       pinned: defaults.rolling ? false : pinned,
       expires_at,
@@ -288,11 +308,12 @@ export function parseArchiveBlockMarkdown(blockName, markdownText, hotConfig = D
     const observed_at = normalizeTimestamp(match[2], "observed_at");
     const retired_at = normalizeTimestamp(match[3], "retired_at");
     const reason = match[4].trim();
-    const { content, source } = stripTrailingTags(match[5]);
+    const { content, valid_from, source } = stripTrailingTags(match[5]);
     if (!content) continue;
     entries.push({
       key,
       observed_at,
+      valid_from: valid_from ?? observed_at,
       retired_at,
       reason,
       content,
@@ -463,6 +484,7 @@ function archiveEntry(state, blockName, entry, retiredAt, reason) {
   state.archive[blockName].entries.unshift({
     key: entry.key,
     observed_at: entry.observed_at,
+    valid_from: entry.valid_from ?? entry.observed_at,
     retired_at: retiredAt,
     reason,
     content: entry.content,
@@ -509,6 +531,7 @@ function serializeEntriesForDiff(entries) {
     entries.map((e) => ({
       key: e.key,
       observed_at: e.observed_at,
+      valid_from: e.valid_from ?? e.observed_at,
       content: e.content,
       pinned: Boolean(e.pinned),
       expires_at: e.expires_at ?? null,
@@ -559,9 +582,21 @@ export function validateHotPatch(patch) {
     const observed_at = normalizeTimestamp(item.observed_at, "observed_at");
     const observed_at_ms = parseStrictTimestamp(observed_at, "observed_at").getTime();
 
+    let valid_from = observed_at;
+    if (item.valid_from !== undefined && item.valid_from !== null && item.valid_from !== "") {
+      valid_from = normalizeTimestamp(item.valid_from, "valid_from");
+    }
+
     let expires_at = null;
     if (item.expires_at !== undefined && item.expires_at !== null && item.expires_at !== "") {
       expires_at = normalizeTimestamp(item.expires_at, "expires_at");
+      const validFromMs = parseStrictTimestamp(valid_from, "valid_from").getTime();
+      const expiresAtMs = parseStrictTimestamp(expires_at, "expires_at").getTime();
+      if (validFromMs > expiresAtMs) {
+        throw new MemoryValidationError(
+          `valid_from (${valid_from}) cannot be after expires_at (${expires_at}) for key ${key}`,
+        );
+      }
     }
 
     const supersedes = [];
@@ -597,6 +632,7 @@ export function validateHotPatch(patch) {
       content,
       observed_at,
       observed_at_ms,
+      valid_from,
       supersedes,
       expires_at,
       pinned: rolling ? false : Boolean(item.pinned),
@@ -644,9 +680,22 @@ export function validateHotPatch(patch) {
       const observed_at = normalizeTimestamp(item.observed_at, "observed_at");
       const observed_at_ms = parseStrictTimestamp(observed_at, "observed_at").getTime();
 
+      let valid_from = observed_at;
+      if (item.valid_from !== undefined && item.valid_from !== null && item.valid_from !== "") {
+        valid_from = normalizeTimestamp(item.valid_from, "valid_from");
+      }
+
       let expires_at = null;
       if (item.expires_at !== undefined && item.expires_at !== null && item.expires_at !== "") {
         expires_at = normalizeTimestamp(item.expires_at, "expires_at");
+        if (
+          parseStrictTimestamp(valid_from, "valid_from").getTime() >
+          parseStrictTimestamp(expires_at, "expires_at").getTime()
+        ) {
+          throw new MemoryValidationError(
+            `valid_from (${valid_from}) cannot be after expires_at (${expires_at}) for working_state key ${key}`,
+          );
+        }
       }
 
       const source =
@@ -659,6 +708,7 @@ export function validateHotPatch(patch) {
         content,
         observed_at,
         observed_at_ms,
+        valid_from,
         expires_at,
         pinned: false,
         source,
@@ -768,6 +818,7 @@ export function applyHotPatch(
       if (
         existing.content === op.content &&
         existing.pinned === op.pinned &&
+        (existing.valid_from ?? existing.observed_at) === (op.valid_from ?? op.observed_at) &&
         existing.expires_at === op.expires_at &&
         existing.source === op.source &&
         existing.observed_at === op.observed_at
@@ -824,6 +875,7 @@ export function applyHotPatch(
       key: op.key,
       observed_at: op.observed_at,
       observed_at_ms: op.observed_at_ms,
+      valid_from: op.valid_from ?? op.observed_at,
       content: op.content,
       pinned: rolling ? false : op.pinned,
       expires_at: op.expires_at,
@@ -843,6 +895,7 @@ export function applyHotPatch(
           key: item.key,
           observed_at: item.observed_at,
           observed_at_ms: item.observed_at_ms,
+          valid_from: item.valid_from ?? item.observed_at,
           content: item.content,
           pinned: false,
           expires_at: item.expires_at,
@@ -1141,4 +1194,239 @@ export function buildMigrationPatchFromLegacyMemory(legacyMarkdown, { now = new 
   }
 
   return { upserts, retire: [] };
+}
+
+/**
+ * Parse an archive entry's free-text reason into a normalized temporal validity status
+ * and optional canonical supersession target (`block:key`).
+ */
+export function parseArchiveReason(reason, defaultBlock) {
+  const trimmed = String(reason || "").trim();
+  const supMatch = /^superseded by\s+([^\s|)]+)/i.exec(trimmed);
+  if (supMatch) {
+    try {
+      const target = parseSupersedeTarget(supMatch[1], defaultBlock);
+      return {
+        validity_status: "superseded",
+        superseded_by: `${target.block}:${target.key}`,
+      };
+    } catch {
+      return { validity_status: "superseded", superseded_by: supMatch[1].trim() };
+    }
+  }
+  if (/^invalidated\b/i.test(trimmed)) {
+    return { validity_status: "retired", superseded_by: null };
+  }
+  if (/^expired\b/i.test(trimmed)) {
+    return { validity_status: "expired", superseded_by: null };
+  }
+  if (/^(?:stale|demoted)\b/i.test(trimmed)) {
+    return { validity_status: "demoted", superseded_by: null };
+  }
+  return { validity_status: "retired", superseded_by: null };
+}
+
+/**
+ * Derive canonical temporal validity intervals `[valid_from, valid_until)` and supersession
+ * lineage for all slow-variable hot & archive entries.
+ *
+ * Crucial conflict-isolation invariant:
+ *   - `superseded`, `retired` (invalidated), and `expired` entries have closed validity intervals
+ *     ending at `retired_at` (`valid_until`), isolating them from current-truth recall.
+ *   - `demoted` / `stale` entries were merely evicted from the resident MEMORY.md budget and stay
+ *     uncontradicted (`valid_until = null`) UNLESS a newer entry exists for the same `block:key`,
+ *     in which case they transition to `superseded` ending at the successor's `valid_from`.
+ */
+export function buildTemporalMemoryRecords(hotState, { now = new Date() } = {}) {
+  const nowDt = now instanceof Date ? now : parseStrictTimestamp(String(now), "now");
+  const nowMs = nowDt.getTime();
+  const records = [];
+
+  for (const blockName of CORE_BLOCKS) {
+    const hotEntries = hotState.hot?.[blockName]?.entries ?? [];
+    const archEntries = hotState.archive?.[blockName]?.entries ?? [];
+
+    // Collect valid_from timelines per key across hot + archive so budget-demoted entries
+    // superseded later by a fresh entry on the same key get an exact closed interval.
+    const timelineByKey = new Map();
+    const recordTimeline = (key, validFrom, validFromMs, isHot) => {
+      let arr = timelineByKey.get(key);
+      if (!arr) {
+        arr = [];
+        timelineByKey.set(key, arr);
+      }
+      arr.push({ valid_from: validFrom, valid_from_ms: validFromMs, isHot });
+    };
+
+    for (const e of hotEntries) {
+      const vf = e.valid_from ?? e.observed_at;
+      const vfMs = parseStrictTimestamp(vf, "valid_from").getTime();
+      recordTimeline(e.key, vf, vfMs, true);
+    }
+    for (const e of archEntries) {
+      const vf = e.valid_from ?? e.observed_at;
+      const vfMs = parseStrictTimestamp(vf, "valid_from").getTime();
+      recordTimeline(e.key, vf, vfMs, false);
+    }
+
+    for (const arr of timelineByKey.values()) {
+      arr.sort((a, b) => a.valid_from_ms - b.valid_from_ms);
+    }
+
+    for (const e of hotEntries) {
+      const observedMs =
+        e.observed_at_ms ?? parseStrictTimestamp(e.observed_at, "observed_at").getTime();
+      const validFrom = e.valid_from ?? e.observed_at;
+      const validFromMs = parseStrictTimestamp(validFrom, "valid_from").getTime();
+      const validUntil = e.expires_at ?? null;
+      const validUntilMs = validUntil
+        ? parseStrictTimestamp(validUntil, "valid_until").getTime()
+        : null;
+      const validityStatus =
+        validUntilMs !== null && validUntilMs <= nowMs ? "expired" : "active";
+
+      records.push({
+        id: `hot:${blockName}:${e.key}`,
+        tier: "hot",
+        block: blockName,
+        key: e.key,
+        content: e.content,
+        observed_at: e.observed_at,
+        observed_at_ms: observedMs,
+        valid_from: validFrom,
+        valid_from_ms: validFromMs,
+        valid_until: validUntil,
+        valid_until_ms: validUntilMs,
+        retired_at: null,
+        reason: null,
+        validity_status: validityStatus,
+        superseded_by: null,
+        source: e.source ?? null,
+        pinned: e.pinned ? 1 : 0,
+      });
+    }
+
+    archEntries.forEach((e, idx) => {
+      const observedMs = parseStrictTimestamp(e.observed_at, "observed_at").getTime();
+      const validFrom = e.valid_from ?? e.observed_at;
+      const validFromMs = parseStrictTimestamp(validFrom, "valid_from").getTime();
+      const retiredMs = parseStrictTimestamp(e.retired_at, "retired_at").getTime();
+      const parsed = parseArchiveReason(e.reason, blockName);
+
+      let validityStatus = parsed.validity_status;
+      let supersededBy = parsed.superseded_by;
+      let validUntil = e.retired_at;
+      let validUntilMs = retiredMs;
+
+      if (validityStatus === "demoted") {
+        const keyTimeline = timelineByKey.get(e.key) ?? [];
+        const successor =
+          keyTimeline.find((item) => item.valid_from_ms > validFromMs) ??
+          keyTimeline.find((item) => item.isHot && item.valid_from_ms >= validFromMs) ??
+          null;
+        if (successor) {
+          validityStatus = "superseded";
+          supersededBy = `${blockName}:${e.key}`;
+          validUntil = successor.valid_from;
+          validUntilMs = successor.valid_from_ms;
+        } else {
+          validUntil = null;
+          validUntilMs = null;
+        }
+      }
+
+      records.push({
+        id: `archive:${blockName}:${e.key}:${idx}`,
+        tier: "archive",
+        block: blockName,
+        key: e.key,
+        content: e.content,
+        observed_at: e.observed_at,
+        observed_at_ms: observedMs,
+        valid_from: validFrom,
+        valid_from_ms: validFromMs,
+        valid_until: validUntil,
+        valid_until_ms: validUntilMs,
+        retired_at: e.retired_at,
+        reason: e.reason,
+        validity_status: validityStatus,
+        superseded_by: supersededBy,
+        source: e.source ?? null,
+        pinned: 0,
+      });
+    });
+  }
+
+  return records;
+}
+
+/**
+ * Reconstruct which slow-variable memory entries were valid at a specific point in time (`asOf`),
+ * evaluating interval containment `valid_from <= asOf < valid_until` without mixing old/new facts.
+ */
+export function projectHotBlocksAsOf(hotState, asOf, { hotConfig = DEFAULT_HOT_CONFIG } = {}) {
+  const asOfMs = parseTimeBoundMs(asOf, { isEnd: true });
+  if (asOfMs === null) {
+    throw new MemoryValidationError("as_of must be a valid ISO-8601 date or timestamp");
+  }
+  const asOfDt = new Date(asOfMs);
+  const allRecords = buildTemporalMemoryRecords(hotState, { now: asOfDt });
+
+  const bestByBlockKey = new Map();
+  for (const r of allRecords) {
+    if (r.valid_from_ms > asOfMs) continue;
+    if (r.valid_until_ms !== null && r.valid_until_ms <= asOfMs) continue;
+    const bk = `${r.block}:${r.key}`;
+    const prev = bestByBlockKey.get(bk);
+    if (
+      !prev ||
+      r.valid_from_ms > prev.valid_from_ms ||
+      (r.valid_from_ms === prev.valid_from_ms && r.tier === "hot" && prev.tier !== "hot")
+    ) {
+      bestByBlockKey.set(bk, r);
+    }
+  }
+
+  const blocks = {};
+  for (const blockName of CORE_BLOCKS) {
+    const cfg = getBlockConfig(blockName, hotConfig);
+    const entries = [...bestByBlockKey.values()]
+      .filter((r) => r.block === blockName)
+      .sort((a, b) => {
+        if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+        if (b.valid_from_ms !== a.valid_from_ms) return b.valid_from_ms - a.valid_from_ms;
+        return a.key.localeCompare(b.key);
+      })
+      .map((r) => ({
+        key: r.key,
+        content: r.content,
+        observed_at: r.observed_at,
+        valid_from: r.valid_from,
+        valid_until: r.valid_until,
+        validity_status: r.validity_status,
+        superseded_by: r.superseded_by,
+        tier: r.tier,
+        source: r.source,
+        pinned: Boolean(r.pinned),
+      }));
+
+    blocks[blockName] = {
+      meta: {
+        ...(hotState.hot?.[blockName]?.meta ?? {
+          block: blockName,
+          title: cfg.title,
+          tier: "hot",
+          rolling: false,
+          description: cfg.description,
+        }),
+        as_of: formatUtcIsoSeconds(asOfDt),
+      },
+      entries,
+    };
+  }
+
+  return {
+    as_of: formatUtcIsoSeconds(asOfDt),
+    blocks,
+  };
 }

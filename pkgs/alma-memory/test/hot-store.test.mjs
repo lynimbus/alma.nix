@@ -8,11 +8,14 @@ import { MemoryValidationError } from "../src/errors.mjs";
 import {
   applyHotPatch,
   buildMigrationPatchFromLegacyMemory,
+  buildTemporalMemoryRecords,
   compileHotMemoryMarkdown,
   createEmptyHotState,
+  formatHotEntryLine,
   loadHotState,
   parseArchiveBlockMarkdown,
   parseHotBlockMarkdown,
+  projectHotBlocksAsOf,
   renderHotBlockBody,
   saveHotState,
 } from "../src/hot-store.mjs";
@@ -668,4 +671,135 @@ test("working_state validation rejects malformed payloads, missing timestamps, a
     () => parseArchiveBlockMarkdown("working_state", "---\nblock: working_state\n---\n"),
     MemoryValidationError,
   );
+});
+
+test("buildTemporalMemoryRecords derives [valid_from, valid_until) intervals, isolates superseded/retired from demoted, and round-trips custom valid_from", () => {
+  withTempDir((dir) => {
+    const hotConfig = {
+      maxHotChars: 4800,
+      profileLimitChars: 1600,
+      preferencesLimitChars: 1400,
+      decisionsLimitChars: 1800,
+      maxEntriesPerBlock: 2,
+      profileTtlDays: 365,
+      preferencesTtlDays: 180,
+      decisionsTtlDays: 365,
+    };
+
+    const base = createEmptyHotState(hotConfig);
+    // 1. Seed initial decision (custom valid_from earlier than observed_at) + budget-demoted decision + retired decision.
+    const r1 = applyHotPatch(
+      base,
+      {
+        upserts: [
+          {
+            block: "decisions",
+            key: "mem-arch",
+            content: "第一版：使用单文件 MEMORY.md。",
+            observed_at: "2026-12-02T10:00:00Z",
+            valid_from: "2026-12-01T00:00:00Z",
+            source: "t1/m1",
+          },
+          {
+            block: "decisions",
+            key: "budget-sunk",
+            content: "未被推翻但因预算沉底的历史决定。",
+            observed_at: "2026-12-03T10:00:00Z",
+          },
+          {
+            block: "decisions",
+            key: "temp-flag",
+            content: "开启临时调试开关。",
+            observed_at: "2026-12-04T10:00:00Z",
+          },
+        ],
+      },
+      { now: "2026-12-05T00:00:00Z", hotConfig },
+    );
+
+    // maxEntriesPerBlock=2 sinks oldest `mem-arch` by budget first; now override `mem-arch` and retire `temp-flag`.
+    const r2 = applyHotPatch(
+      r1.state,
+      {
+        upserts: [
+          {
+            block: "decisions",
+            key: "mem-arch",
+            content: "第二版：切换到热冷分层架构。",
+            observed_at: "2026-12-10T09:00:00Z",
+            source: "t2/m1",
+          },
+        ],
+        retire: [
+          {
+            block: "decisions",
+            key: "temp-flag",
+            reason: "调试结束",
+            retired_at: "2026-12-08T12:00:00Z",
+          },
+        ],
+      },
+      { now: "2026-12-10T10:00:00Z", hotConfig },
+    );
+
+    // Custom valid_from > expires_at is rejected.
+    assert.throws(
+      () =>
+        applyHotPatch(r2.state, {
+          upserts: [
+            {
+              block: "decisions",
+              key: "bad-window",
+              content: "非法区间",
+              observed_at: "2026-12-10T00:00:00Z",
+              valid_from: "2026-12-15T00:00:00Z",
+              expires_at: "2026-12-12T00:00:00Z",
+            },
+          ],
+        }),
+      MemoryValidationError,
+    );
+
+    // Save & reload preserves custom `[from:...]` on archive and emits NO `[from:...]` when valid_from === observed_at.
+    saveHotState(dir, r2.state);
+    const hotLine = formatHotEntryLine(r2.state.hot.decisions.entries[0]);
+    assert.doesNotMatch(hotLine, /\[from:/);
+    const reloaded = loadHotState(dir, hotConfig);
+
+    const records = buildTemporalMemoryRecords(reloaded, { now: "2026-12-11T00:00:00Z" });
+    const hotArch = records.find((r) => r.tier === "hot" && r.key === "mem-arch");
+    const oldArch = records.find((r) => r.tier === "archive" && r.key === "mem-arch");
+    const retiredFlag = records.find((r) => r.tier === "archive" && r.key === "temp-flag");
+    const demotedSunk = records.find((r) => r.key === "budget-sunk");
+
+    assert.equal(hotArch.validity_status, "active");
+    assert.equal(hotArch.valid_from, "2026-12-10T09:00:00Z");
+    assert.equal(hotArch.valid_until, null);
+
+    // `mem-arch` v1 was budget-demoted earlier, then succeeded by a newer `mem-arch` on Dec 10 -> transitions to `superseded`!
+    assert.equal(oldArch.validity_status, "superseded");
+    assert.equal(oldArch.superseded_by, "decisions:mem-arch");
+    assert.equal(oldArch.valid_from, "2026-12-01T00:00:00Z");
+    assert.equal(oldArch.valid_until, "2026-12-10T09:00:00Z");
+
+    assert.equal(retiredFlag.validity_status, "retired");
+    assert.equal(retiredFlag.valid_until, "2026-12-08T12:00:00Z");
+
+    // Uncontradicted budget-sunk / still-active entry remains valid.
+    assert.equal(demotedSunk.valid_until, null);
+
+    // Point-in-time `projectHotBlocksAsOf`:
+    // On Dec 6: mem-arch v1, budget-sunk, and temp-flag were active (v2 did not exist yet).
+    const dec6 = projectHotBlocksAsOf(reloaded, "2026-12-06", { hotConfig });
+    const dec6ByKey = new Map(dec6.blocks.decisions.entries.map((e) => [e.key, e]));
+    assert.match(dec6ByKey.get("mem-arch").content, /第一版/);
+    assert.ok(dec6ByKey.has("temp-flag"));
+    assert.ok(dec6ByKey.has("budget-sunk"));
+
+    // On Dec 11: mem-arch v2 is active, temp-flag is gone, v1 is isolated out!
+    const dec11 = projectHotBlocksAsOf(reloaded, "2026-12-11", { hotConfig });
+    const dec11ByKey = new Map(dec11.blocks.decisions.entries.map((e) => [e.key, e]));
+    assert.match(dec11ByKey.get("mem-arch").content, /第二版/);
+    assert.equal(dec11ByKey.has("temp-flag"), false);
+  });
 });

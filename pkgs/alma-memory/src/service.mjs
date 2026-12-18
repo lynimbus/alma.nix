@@ -75,13 +75,19 @@ export function saveStateFile(statePath, state) {
   atomicWriteText(statePath, `${JSON.stringify({ ...state, version: 2 }, null, 2)}\n`);
 }
 
-function persistAndPublishHotState(cfg, hotState, action, summary, { commitMessage = null } = {}) {
+function persistAndPublishHotState(
+  cfg,
+  hotState,
+  action,
+  summary,
+  { commitMessage = null, now = new Date() } = {},
+) {
   ensureGitRepo(cfg.memoryDir, cfg.hot);
   const writtenFiles = saveHotState(cfg.memoryDir, hotState);
 
   let coldStats = null;
   withColdDb(cfg.archiveDbPath, (db) => {
-    syncHotStateToColdMemories(db, hotState);
+    syncHotStateToColdMemories(db, hotState, { now });
     coldStats = getColdArchiveStats(db);
   });
   if (coldStats && cfg.cold.obeliskDbPath) {
@@ -258,7 +264,7 @@ export async function runDistill(
   const needsCompile = !fs.existsSync(cfg.compiledMemoryPath);
   let publish = null;
   if (changed || needsInit || needsCompile) {
-    publish = persistAndPublishHotState(cfg, nextHotState, "distill", summary);
+    publish = persistAndPublishHotState(cfg, nextHotState, "distill", summary, { now });
   }
 
   if (newCursor !== null) {
@@ -326,6 +332,7 @@ export function upsertHotEntry(cfg, entry, { now = new Date() } = {}) {
           key: entry.key,
           content: entry.content,
           observed_at,
+          valid_from: entry.valid_from ?? null,
           supersedes: entry.supersedes ?? [],
           expires_at: entry.expires_at ?? null,
           pinned: Boolean(entry.pinned),
@@ -339,7 +346,7 @@ export function upsertHotEntry(cfg, entry, { now = new Date() } = {}) {
       now: nowDt,
       hotConfig: cfg.hot,
     });
-    const publish = persistAndPublishHotState(cfg, next, "set", summary);
+    const publish = persistAndPublishHotState(cfg, next, "set", summary, { now: nowDt });
     return { changed, summary, git: publish.git, state: next };
   });
 }
@@ -366,7 +373,7 @@ export function retireHotEntry(cfg, retireOp, { now = new Date() } = {}) {
       now: nowDt,
       hotConfig: cfg.hot,
     });
-    const publish = persistAndPublishHotState(cfg, next, "retire", summary);
+    const publish = persistAndPublishHotState(cfg, next, "retire", summary, { now: nowDt });
     return { changed, summary, git: publish.git, state: next };
   });
 }
@@ -388,7 +395,7 @@ export function sweepHotMemory(cfg, { now = new Date(), dryRun = false } = {}) {
       if (dryRun) {
         return { dryRun: true, changed, summary };
       }
-      const publish = persistAndPublishHotState(cfg, next, "sweep", summary);
+      const publish = persistAndPublishHotState(cfg, next, "sweep", summary, { now: nowDt });
       return { changed, summary, git: publish.git };
     },
     { enabled: !dryRun },
@@ -492,6 +499,7 @@ export function migrateLegacyMemory(
 
       const publish = persistAndPublishHotState(cfg, next, "migrate", summary, {
         commitMessage: `memory(migrate): import ${patch.upserts.length} entries from legacy MEMORY.md`,
+        now,
       });
       return {
         skipped: false,

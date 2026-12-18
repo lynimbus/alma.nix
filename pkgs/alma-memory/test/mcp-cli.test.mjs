@@ -942,3 +942,202 @@ test("MCP and CLI support working_state rolling block without exposing an archiv
     assert.equal(statusJson.hot.blocks.working_state.archivedEntries, 0);
   });
 });
+
+test("MCP and CLI support temporal conflict isolation (as_of / include_superseded), memory_fs, log resources, and ls/cat", async () => {
+  await withTempEnv(async ({ cfg, almaDir, stateDir }) => {
+    const now = () => new Date("2026-12-11T09:00:00Z");
+
+    // 1. Seed a project-tagged session referencing a specific file path in cold archive.
+    withColdDb(cfg.archiveDbPath, (db) => {
+      ingestIntoColdArchive(db, {
+        sessions: [
+          {
+            id: "s-file",
+            source: "alma",
+            title: "策略演进讨论",
+            project: "/home/lynimbus/workspace/alma.nix",
+            git_branch: "main",
+            created_at: "2026-12-08T08:00:00Z",
+            updated_at: "2026-12-08T08:05:00Z",
+          },
+        ],
+        messages: [
+          {
+            id: "fm0",
+            session_id: "s-file",
+            role: "user",
+            content: "初版在 hot-store.mjs 里使用旧版策略 v1。",
+            created_at: "2026-12-08T08:00:00Z",
+          },
+          {
+            id: "fm1",
+            session_id: "s-file",
+            role: "assistant",
+            content: "已记录初版策略 v1。",
+            created_at: "2026-12-08T08:05:00Z",
+          },
+        ],
+      });
+    });
+
+    // 2. Seed v1 decision on Dec 8 (with provenance source `s-file/fm0`), then override on Dec 10.
+    await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "memory_upsert",
+          arguments: {
+            block: "decisions",
+            key: "conflict-policy",
+            content: "旧版策略 v1：未隔离冲突事实。",
+            timestamp: "2026-12-08T08:00:00Z",
+            source: "s-file/fm0",
+          },
+        },
+      },
+      { cfg, now: () => new Date("2026-12-08T09:00:00Z") },
+    );
+    await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "memory_upsert",
+          arguments: {
+            block: "decisions",
+            key: "conflict-policy",
+            content: "新版策略 v2：按有效时间区间严格隔离冲突事实。",
+            timestamp: "2026-12-10T08:00:00Z",
+          },
+        },
+      },
+      { cfg, now },
+    );
+
+    // 3. Alma native MCP tool discovery STILL picks `memory_search` (never confused by `memory_fs`).
+    const listResp = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 3, method: "tools/list" },
+      { cfg, now },
+    );
+    const picked = simulateAlmaPickMemoryTool(listResp.result.tools);
+    assert.equal(picked.name, "memory_search");
+    assert.ok(listResp.result.tools.some((t) => t.name === "memory_fs"));
+
+    // 4. Default MCP `memory_search` isolates out superseded v1 decision.
+    const curSearch = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "策略 冲突", limit: 5 } },
+      },
+      { cfg, now },
+    );
+    const curMems = simulateAlmaParseMcpMemories(curSearch.result);
+    assert.ok(curMems.some((m) => m.id === "hot:decisions:conflict-policy"));
+    assert.equal(curMems.some((m) => m.id.startsWith("archive:decisions:conflict-policy")), false);
+
+    // 5. MCP `memory_read_blocks` with `as_of: "2026-12-09"` reconstructs historical v1 block state.
+    const asOfBlocks = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "memory_read_blocks", arguments: { block: "decisions", as_of: "2026-12-09" } },
+      },
+      { cfg, now },
+    );
+    assert.equal(asOfBlocks.result.structuredContent.blocks.decisions.entries.length, 1);
+    assert.match(asOfBlocks.result.structuredContent.blocks.decisions.entries[0].content, /旧版策略 v1/);
+
+    // 6. MCP `memory_search` with direct `file` lookup finds `s-file/fm0` via full workspace path.
+    const fileSearch = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: {
+          name: "memory_search",
+          arguments: { file: "pkgs/alma-memory/src/hot-store.mjs", project: "alma.nix" },
+        },
+      },
+      { cfg, now },
+    );
+    assert.equal(fileSearch.result.structuredContent.count, 1);
+    assert.equal(fileSearch.result.structuredContent.hits[0].match.message_id, "fm0");
+
+    // 7. MCP `memory_fs`, `resources/templates/list`, and `resources/read` (`memory://logs/...`).
+    const fsDirResp = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "memory_fs", arguments: { path: "/dates/2026-12-08" } },
+      },
+      { cfg, now },
+    );
+    assert.equal(fsDirResp.result.structuredContent.kind, "dir");
+    assert.equal(fsDirResp.result.structuredContent.entries[0].session_id, "s-file");
+
+    const fsCatResp = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: { name: "memory_fs", arguments: { path: "/dates/2026-12-08/alma/s-file.md#L0-L0" } },
+      },
+      { cfg, now },
+    );
+    assert.equal(fsCatResp.result.structuredContent.kind, "file");
+    assert.equal(fsCatResp.result.structuredContent.messages.length, 1);
+    assert.match(fsCatResp.result.structuredContent.markdown, /hot-store\.mjs/);
+
+    const tplResp = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 9, method: "resources/templates/list" },
+      { cfg, now },
+    );
+    assert.ok(tplResp.result.resourceTemplates.some((t) => t.uriTemplate === "memory://logs/dates/{date}"));
+
+    const logIndexResp = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 10, method: "resources/read", params: { uri: "memory://logs/index.md" } },
+      { cfg, now },
+    );
+    assert.match(logIndexResp.result.contents[0].text, /\/dates\/2026-12-08/);
+
+    const logSessionResp = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 11, method: "resources/read", params: { uri: "memory://logs/sessions/s-file" } },
+      { cfg, now },
+    );
+    assert.match(logSessionResp.result.contents[0].text, /初版在 hot-store\.mjs/);
+
+    // 8. CLI `ls`, `cat`, `search --file`, and `blocks --as-of`.
+    const run = async (args) => {
+      const out = [];
+      const err = [];
+      const code = await main(
+        ["--ignore-config-file", "--alma-dir", almaDir, "--state-dir", stateDir, ...args],
+        { log: (l) => out.push(l), errorLog: (l) => err.push(l), now },
+      );
+      return { code, stdout: out.join("\n"), stderr: err.join("\n") };
+    };
+
+    const lsRes = await run(["ls", "/projects/alma.nix", "--json"]);
+    assert.equal(lsRes.code, 0, lsRes.stderr);
+    assert.equal(JSON.parse(lsRes.stdout).entries[0].session_id, "s-file");
+
+    const catRes = await run(["cat", "/dates/2026-12-08/alma/s-file.md", "--grep", "hot-store.mjs"]);
+    assert.equal(catRes.code, 0, catRes.stderr);
+    assert.match(catRes.stdout, /初版在 hot-store\.mjs/);
+
+    const asOfCli = await run(["blocks", "decisions", "--as-of", "2026-12-09", "--json"]);
+    assert.equal(asOfCli.code, 0, asOfCli.stderr);
+    assert.match(JSON.parse(asOfCli.stdout).blocks.decisions.entries[0].content, /旧版策略 v1/);
+
+    const fileSearchCli = await run(["search", "--file", "pkgs/alma-memory/src/hot-store.mjs", "--json"]);
+    assert.equal(fileSearchCli.code, 0, fileSearchCli.stderr);
+    assert.equal(JSON.parse(fileSearchCli.stdout).hits[0].match.message_id, "fm0");
+  });
+});

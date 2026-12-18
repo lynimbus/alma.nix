@@ -9,6 +9,8 @@ import {
   createObeliskQueryApi,
   getSessionContext,
   ingestIntoColdArchive,
+  openColdDb,
+  queryColdMemories,
   searchColdArchive,
   syncHotStateToColdMemories,
   withColdDb,
@@ -786,5 +788,261 @@ test("system time prefixes and context shells are stripped on ingestion and on r
     assert.equal(extCtx.session.title, "磁盘排障");
     assert.equal(extCtx.messages[0].content, "这个命令是不是卡住了，帮我排查 NixOS 磁盘挂载超时");
     assert.equal(extCtx.messages.some((m) => m.message_id === "ob-m2"), false);
+  });
+});
+
+test("cold DB upgrades v1 memories table in-place and isolates superseded/retired facts while supporting asOf time-travel", () => {
+  withTempDir((tmp) => {
+    const archiveDbPath = path.join(tmp, "v1-archive.sqlite");
+
+    // 1. Create a legacy v1 SQLite DB without temporal validity columns.
+    const rawDb = new DatabaseSync(archiveDbPath);
+    rawDb.exec(`
+      CREATE TABLE archive_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT 'alma', title TEXT NOT NULL DEFAULT '',
+        project TEXT, git_branch TEXT, created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+        updated_at TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, message_count INTEGER NOT NULL DEFAULT 0,
+        metadata TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE TABLE messages (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, parent_uuid TEXT, turn_index INTEGER NOT NULL,
+        source TEXT NOT NULL DEFAULT 'alma', role TEXT NOT NULL, content TEXT NOT NULL, search_text TEXT NOT NULL,
+        raw_json TEXT NOT NULL, model TEXT, created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+        timestamp TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE VIRTUAL TABLE messages_fts USING fts5(message_id UNINDEXED, session_id UNINDEXED, source UNINDEXED, role UNINDEXED, title, content, search_text, tokenize='unicode61');
+      CREATE TABLE memories (
+        id TEXT PRIMARY KEY, tier TEXT NOT NULL, block TEXT NOT NULL, key TEXT NOT NULL,
+        content TEXT NOT NULL, observed_at TEXT NOT NULL, observed_at_ms INTEGER NOT NULL,
+        retired_at TEXT, reason TEXT, source TEXT, pinned INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE VIRTUAL TABLE memories_fts USING fts5(memory_id UNINDEXED, tier UNINDEXED, block UNINDEXED, key, content, search_text, tokenize='unicode61');
+    `);
+    rawDb
+      .prepare("INSERT INTO archive_meta VALUES ('schema_version', '1')")
+      .run();
+    rawDb
+      .prepare(
+        "INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        "hot:decisions:mem-arch",
+        "hot",
+        "decisions",
+        "mem-arch",
+        "采用 alma-memory 热冷分层架构。",
+        "2026-12-10T09:00:00Z",
+        Date.parse("2026-12-10T09:00:00Z"),
+        null,
+        null,
+        "t2/m1",
+        0,
+      );
+    rawDb
+      .prepare(
+        "INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        "archive:decisions:mem-arch:0",
+        "archive",
+        "decisions",
+        "mem-arch",
+        "使用旧版单文件 alma-memory-distill。",
+        "2026-12-08T01:00:00Z",
+        Date.parse("2026-12-08T01:00:00Z"),
+        "2026-12-10T09:00:00Z",
+        "superseded by mem-arch",
+        "t1/m1",
+        0,
+      );
+    rawDb
+      .prepare(
+        "INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        "archive:decisions:sunk-ok:0",
+        "archive",
+        "decisions",
+        "sunk-ok",
+        "冷层继续使用 alma-memory SQLite FTS5。",
+        "2026-12-07T01:00:00Z",
+        Date.parse("2026-12-07T01:00:00Z"),
+        "2026-12-09T01:00:00Z",
+        "demoted (budget)",
+        null,
+        0,
+      );
+    rawDb.exec(
+      "INSERT INTO memories_fts (memory_id, tier, block, key, content, search_text) SELECT id, tier, block, key, content, key || ' ' || content FROM memories;",
+    );
+    rawDb.close();
+
+    // 2. Opening with openColdDb migrates v1 -> v2 seamlessly in-place.
+    const db = openColdDb(archiveDbPath);
+    try {
+      const schemaVer = db.prepare("SELECT value FROM archive_meta WHERE key = 'schema_version'").get();
+      assert.equal(schemaVer.value, "2");
+
+      // activeOnly isolates out superseded archive entry while keeping active hot + uncontradicted demoted entry!
+      const activeOnly = queryColdMemories(db, {
+        query: "alma-memory",
+        activeOnly: true,
+        now: new Date("2026-12-11T00:00:00Z"),
+      });
+      assert.deepEqual(
+        activeOnly.map((r) => r.id).sort(),
+        ["archive:decisions:sunk-ok:0", "hot:decisions:mem-arch"],
+      );
+
+      // Point-in-time `asOf: "2026-12-09"` returns the v1 decision valid on Dec 9, NOT the Dec 10 replacement!
+      const asOfDec9 = queryColdMemories(db, {
+        query: "alma-memory",
+        asOf: "2026-12-09",
+      });
+      assert.ok(asOfDec9.some((r) => r.id === "archive:decisions:mem-arch:0"));
+      assert.equal(asOfDec9.some((r) => r.id === "hot:decisions:mem-arch"), false);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test("direct file-path/project lookup, Alma metadata cwd extraction, and virtual log filesystem (obelisk.fs)", () => {
+  withTempDir((tmp) => {
+    const almaDir = path.join(tmp, "alma");
+    const stateDir = path.join(tmp, "state");
+    const obeliskDbPath = path.join(tmp, "obelisk.sqlite");
+    fs.mkdirSync(almaDir);
+
+    // 1. Seed Alma DB with workspace cwd in chat_threads.metadata JSON.
+    const almaDbPath = path.join(almaDir, "chat_threads.db");
+    const almaDb = createAlmaDb(almaDbPath, { walMode: false });
+    almaDb
+      .prepare(
+        `INSERT INTO chat_threads (id, title, metadata, created_at, updated_at, is_incognito, is_generating)
+         VALUES (?, ?, ?, ?, ?, 0, 0)`,
+      )
+      .run(
+        "alma-fs-1",
+        "优化 hot-store 有效区间",
+        JSON.stringify({ cwd: "/home/lynimbus/workspace/alma.nix", gitBranch: "main" }),
+        "2026-12-10T08:00:00.000Z",
+        "2026-12-10T08:05:00.000Z",
+      );
+    insertMsg(almaDb, "af0", "alma-fs-1", "2026-12-10T08:00:00.000Z", "user", [
+      { type: "text", text: "检查一下 hot-store.mjs 的归档逻辑。" },
+    ]);
+    insertMsg(almaDb, "af1", "alma-fs-1", "2026-12-10T08:02:00.000Z", "assistant", [
+      { type: "text", text: "已在 pkgs/alma-memory/default.nix 和 hot-store.mjs 补齐测试。" },
+    ]);
+    insertMsg(almaDb, "af2", "alma-fs-1", "2026-12-10T08:05:00.000Z", "user", [
+      { type: "text", text: "另外检查下 src 目录下其他文件。" },
+    ]);
+
+    almaDb
+      .prepare(
+        `INSERT INTO chat_threads (id, title, metadata, created_at, updated_at, is_incognito, is_generating)
+         VALUES (?, ?, ?, ?, ?, 0, 0)`,
+      )
+      .run(
+        "alma-backup-1",
+        "备份打包",
+        JSON.stringify({ cwd: "/home/lynimbus/workspace/other-repo" }),
+        "2026-12-11T09:00:00.000Z",
+        "2026-12-11T09:02:00.000Z",
+      );
+    insertMsg(almaDb, "ab0", "alma-backup-1", "2026-12-11T09:00:00.000Z", "user", [
+      { type: "text", text: "修改了 pkgs/alma-backup/default.nix 的构建参数。" },
+    ]);
+    insertMsg(almaDb, "ab1", "alma-backup-1", "2026-12-11T09:02:00.000Z", "assistant", [
+      { type: "text", text: "确认 src 目录权限正常。" },
+    ]);
+    almaDb.close();
+
+    const cfg = resolveConfig({ ignoreConfigFile: true, almaDir, stateDir, cold: { obeliskDbPath } });
+    const archived = runArchive(cfg);
+    assert.equal(archived.messagesInserted, 5);
+
+    // 2. Seed federated external Obelisk DB with another session under alma.nix.
+    const odb = new DatabaseSync(obeliskDbPath);
+    odb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, cwd TEXT, git_branch TEXT, started_at TEXT, ended_at TEXT);
+      CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT);
+      CREATE VIRTUAL TABLE messages_fts USING fts5(text, tokenize='unicode61');
+    `);
+    odb
+      .prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        "claude-fs-1",
+        "claude",
+        "Selector 调优",
+        "/home/lynimbus/workspace/alma.nix",
+        "main",
+        "2026-12-10T12:00:00Z",
+        "2026-12-10T12:05:00Z",
+      );
+    odb
+      .prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?)")
+      .run("cf0", "claude-fs-1", "user", "查看 src/hot-store.mjs 和 selector.mjs 的冲突隔离。", "2026-12-10T12:00:00Z");
+    odb
+      .prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?)")
+      .run("cf1", "claude-fs-1", "assistant", "已验证 selector.mjs 不会混入旧结论。", "2026-12-10T12:05:00Z");
+    odb.exec("INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages;");
+    odb.close();
+
+    const api = createObeliskQueryApi(cfg.archiveDbPath, { obeliskDbPath });
+
+    // 3. Full file-path query (`pkgs/alma-memory/src/hot-store.mjs`) matches messages mentioning `hot-store.mjs`
+    //    and NEVER false-matches unrelated messages containing only generic `src`!
+    const pathQueryHits = api.search("pkgs/alma-memory/src/hot-store.mjs", { before: 0, after: 0 });
+    assert.ok(pathQueryHits.length >= 2);
+    assert.equal(pathQueryHits.some((h) => h.match.message_id === "ab1"), false);
+
+    // 4. Direct `--file` filter on generic filename with parent dir (`pkgs/alma-memory/default.nix`)
+    //    matches `alma-memory/default.nix` and does NOT false-match `pkgs/alma-backup/default.nix`!
+    const genericFileHits = api.search("", { file: "pkgs/alma-memory/default.nix", before: 0, after: 0 });
+    assert.equal(genericFileHits.length, 1);
+    assert.equal(genericFileHits[0].match.message_id, "af1");
+
+    // 5. Project filter restricts federated results to `alma.nix` only.
+    const projSessions = api.sessions({ project: "alma.nix" });
+    assert.deepEqual(
+      projSessions.map((s) => s.id).sort(),
+      ["alma-fs-1", "claude-fs-1"],
+    );
+
+    // 6. Virtual log filesystem navigation & direct session file reading with `#L` turn range & `grep`.
+    const rootDir = api.fs("/");
+    assert.equal(rootDir.kind, "dir");
+    assert.ok(rootDir.entries.some((e) => e.path === "/dates/2026-12-10"));
+
+    const dec10Dir = api.fs("/dates/2026-12-10");
+    assert.equal(dec10Dir.kind, "dir");
+    assert.equal(dec10Dir.entries.length, 2);
+    assert.ok(dec10Dir.entries.some((e) => e.path === "/dates/2026-12-10/alma/alma-fs-1.md"));
+    assert.ok(dec10Dir.entries.some((e) => e.path === "/dates/2026-12-10/obelisk:claude/claude-fs-1.md"));
+
+    const projDir = api.fs("/projects/alma.nix", { file: "selector.mjs" });
+    assert.equal(projDir.kind, "dir");
+    assert.equal(projDir.entries.length, 1);
+    assert.equal(projDir.entries[0].session_id, "claude-fs-1");
+
+    // Direct cat with `#L0-L1` turn range anchor.
+    const catRange = api.fs("/dates/2026-12-10/alma/alma-fs-1.md#L0-L1");
+    assert.equal(catRange.kind, "file");
+    assert.equal(catRange.session.project, "/home/lynimbus/workspace/alma.nix");
+    assert.equal(catRange.messages.length, 2);
+    assert.deepEqual(
+      catRange.messages.map((m) => m.turn_index),
+      [0, 1],
+    );
+    assert.match(catRange.markdown, /\[#0 2026-12-10T08:00:00\.000Z\] user:/);
+
+    // Intra-session grep & role slicing.
+    const catGrep = api.fs("alma-fs-1", { grep: "default.nix", role: "assistant" });
+    assert.equal(catGrep.kind, "file");
+    assert.equal(catGrep.messages.length, 1);
+    assert.equal(catGrep.messages[0].message_id, "af1");
   });
 });

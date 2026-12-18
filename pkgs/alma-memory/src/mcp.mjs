@@ -16,6 +16,7 @@ import {
   CORE_BLOCKS,
   isRollingBlock,
   loadHotState,
+  projectHotBlocksAsOf,
   renderHotBlockMarkdown,
 } from "./hot-store.mjs";
 import { searchColdWithSelector } from "./selector.mjs";
@@ -31,7 +32,7 @@ export const MCP_TOOLS = [
   {
     name: "memory_read_blocks",
     description:
-      "Read resident hot memory blocks (profile, preferences, decisions, and rolling 72h working_state) with mandatory timestamps, and optionally sunken archive entries for slow-variable blocks.",
+      "Read resident hot memory blocks (profile, preferences, decisions, and rolling 72h working_state) with mandatory timestamps, optional sunken archive entries, or point-in-time `as_of` temporal projection.",
     inputSchema: {
       type: "object",
       properties: {
@@ -43,6 +44,11 @@ export const MCP_TOOLS = [
         include_archived: {
           type: "boolean",
           description: "Include sunken/superseded archive entries alongside active hot entries.",
+        },
+        as_of: {
+          type: "string",
+          description:
+            "Optional ISO-8601 date/timestamp for point-in-time temporal projection across hot + archive validity intervals.",
         },
       },
       additionalProperties: false,
@@ -62,6 +68,11 @@ export const MCP_TOOLS = [
         timestamp: {
           type: "string",
           description: "Optional ISO-8601 observation timestamp (defaults to current UTC time).",
+        },
+        valid_from: {
+          type: "string",
+          description:
+            "Optional ISO-8601 start of validity interval when distinct from observation timestamp.",
         },
         supersedes: {
           type: "array",
@@ -112,6 +123,25 @@ export const MCP_TOOLS = [
         },
         since: { type: "string", description: "Start date/timestamp (YYYY-MM-DD or ISO-8601)." },
         until: { type: "string", description: "End date/timestamp (YYYY-MM-DD or ISO-8601)." },
+        as_of: {
+          type: "string",
+          description:
+            "Point-in-time ISO date/timestamp; isolates structured memories and cold turns valid as of that moment.",
+        },
+        include_superseded: {
+          type: "boolean",
+          description:
+            "Include superseded/retired/expired historical memories instead of isolating to currently valid facts (default false).",
+        },
+        project: {
+          type: "string",
+          description: "Filter sessions and hits by workspace/project path or name.",
+        },
+        file: {
+          type: "string",
+          description:
+            "Direct lookup of conversations referencing a specific file path (e.g. pkgs/alma-memory/src/hot-store.mjs).",
+        },
         session_id: { type: "string" },
         role: { type: "string", enum: ["user", "assistant"] },
         source: {
@@ -170,7 +200,7 @@ export const MCP_TOOLS = [
   {
     name: "memory_context",
     description:
-      "Retrieve verbatim surrounding turns from a specific session (local archive or external Obelisk DB) around a message_id or turn_index.",
+      "Retrieve verbatim surrounding turns from a specific session (local archive or external Obelisk DB) around a message_id/turn_index, or slice by turn range, time window, role, or grep.",
     inputSchema: {
       type: "object",
       required: ["session_id"],
@@ -178,6 +208,12 @@ export const MCP_TOOLS = [
         session_id: { type: "string" },
         message_id: { type: "string" },
         turn_index: { type: "integer", minimum: 0 },
+        from_turn: { type: "integer", minimum: 0 },
+        to_turn: { type: "integer", minimum: 0 },
+        since: { type: "string", description: "Optional start ISO date/timestamp within session." },
+        until: { type: "string", description: "Optional end ISO date/timestamp within session." },
+        role: { type: "string", enum: ["user", "assistant"] },
+        grep: { type: "string", description: "Optional substring filter within the session." },
         source: { type: "string" },
         before: { type: "integer", minimum: 0 },
         after: { type: "integer", minimum: 0 },
@@ -188,6 +224,34 @@ export const MCP_TOOLS = [
           description:
             "Fall back to external Obelisk SQLite DB when session is not in local archive (defaults to true when configured).",
         },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "memory_fs",
+    description:
+      "Browse and directly read raw archived conversation logs like a virtual filesystem (`/` root, `/dates/YYYY-MM-DD`, `/projects/<name>`, `/sources/<src>`, or session file `/dates/YYYY-MM-DD/<source>/<session_id>.md#L0-L20`), with optional file-path, project, time-range, turn-range, and grep filters.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description:
+            "Virtual log path to list or read (default '/'). Supports `#L<start>-L<end>` turn anchors on session files.",
+        },
+        project: { type: "string", description: "Filter by workspace/project path or name." },
+        file: { type: "string", description: "Filter sessions referencing a specific file path." },
+        source: { type: "string", description: "Optional source filter (e.g. 'alma', 'obelisk:claude')." },
+        since: { type: "string", description: "Optional start ISO date/timestamp." },
+        until: { type: "string", description: "Optional end ISO date/timestamp." },
+        from_turn: { type: "integer", minimum: 0 },
+        to_turn: { type: "integer", minimum: 0 },
+        role: { type: "string", enum: ["user", "assistant"] },
+        grep: { type: "string", description: "Optional substring filter when reading a session file." },
+        limit: { type: "integer", minimum: 1, maximum: 200 },
+        offset: { type: "integer", minimum: 0 },
+        include_obelisk: { type: "boolean" },
       },
       additionalProperties: false,
     },
@@ -219,22 +283,31 @@ export const MCP_TOOLS = [
   {
     name: "obelisk_query",
     description:
-      "Obelisk-compatible query interface over the cold archive and external Obelisk DB (overview / sessions / search / messages / memories / read-only sql).",
+      "Obelisk-compatible query interface over the cold archive and external Obelisk DB (overview / sessions / search / messages / memories / fs / read-only sql).",
     inputSchema: {
       type: "object",
       required: ["action"],
       properties: {
         action: {
           type: "string",
-          enum: ["overview", "sessions", "search", "messages", "memories", "sql"],
+          enum: ["overview", "sessions", "search", "messages", "memories", "fs", "sql"],
         },
+        path: { type: "string", description: "Virtual log filesystem path (for action='fs')." },
         query: { type: "string" },
         context: { type: "string" },
         session_id: { type: "string" },
         message_id: { type: "string" },
         turn_index: { type: "integer", minimum: 0 },
+        from_turn: { type: "integer", minimum: 0 },
+        to_turn: { type: "integer", minimum: 0 },
+        grep: { type: "string" },
         since: { type: "string" },
         until: { type: "string" },
+        as_of: { type: "string" },
+        active_only: { type: "boolean" },
+        include_superseded: { type: "boolean" },
+        project: { type: "string" },
+        file: { type: "string" },
         role: { type: "string" },
         source: { type: "string" },
         block: { type: "string", enum: CORE_BLOCKS },
@@ -285,6 +358,27 @@ export const MCP_RESOURCES = [
     description: `Superseded, retired, or sunken archive entries (${name}).`,
     mimeType: "text/markdown",
   })),
+  {
+    uri: "memory://logs/index.md",
+    name: "Virtual Log Filesystem Root Index",
+    description: "Directory overview of archived raw conversation logs by date, project, and source.",
+    mimeType: "text/markdown",
+  },
+];
+
+export const MCP_RESOURCE_TEMPLATES = [
+  {
+    uriTemplate: "memory://logs/dates/{date}",
+    name: "Daily Raw Conversation Log Directory",
+    description: "List archived raw conversation sessions for a specific date (YYYY-MM-DD).",
+    mimeType: "text/markdown",
+  },
+  {
+    uriTemplate: "memory://logs/sessions/{session_id}",
+    name: "Raw Conversation Session Transcript",
+    description: "Read clean verbatim transcript turns for a specific session ID.",
+    mimeType: "text/markdown",
+  },
 ];
 
 function toolResult(data) {
@@ -305,6 +399,22 @@ async function dispatchToolCall(name, args, { cfg, now, callSelectorApi, fetchIm
   switch (name) {
     case "memory_read_blocks": {
       const state = loadHotState(cfg.memoryDir, cfg.hot);
+      if (safeArgs.as_of) {
+        const projected = projectHotBlocksAsOf(state, safeArgs.as_of, { hotConfig: cfg.hot });
+        if (safeArgs.block) {
+          if (isRollingBlock(safeArgs.block)) {
+            return toolResult({
+              as_of: projected.as_of,
+              blocks: { [safeArgs.block]: { meta: state.hot[safeArgs.block].meta, entries: [] } },
+            });
+          }
+          return toolResult({
+            as_of: projected.as_of,
+            blocks: { [safeArgs.block]: projected.blocks[safeArgs.block] },
+          });
+        }
+        return toolResult(projected);
+      }
       const selected = safeArgs.block ? [safeArgs.block] : ALL_HOT_BLOCKS;
       const blocks = {};
       for (const b of selected) {
@@ -327,6 +437,7 @@ async function dispatchToolCall(name, args, { cfg, now, callSelectorApi, fetchIm
           key: safeArgs.key,
           content: safeArgs.content,
           timestamp: safeArgs.timestamp,
+          valid_from: safeArgs.valid_from,
           supersedes: safeArgs.supersedes,
           expires_at: safeArgs.expires_at,
           pinned: safeArgs.pinned,
@@ -371,6 +482,10 @@ async function dispatchToolCall(name, args, { cfg, now, callSelectorApi, fetchIm
         contextHint: safeArgs.context ?? "",
         since: safeArgs.since,
         until: safeArgs.until,
+        asOf: safeArgs.as_of,
+        includeSuperseded: Boolean(safeArgs.include_superseded),
+        project: safeArgs.project,
+        file: safeArgs.file,
         sessionId: safeArgs.session_id,
         role: safeArgs.role,
         source: safeArgs.source,
@@ -399,6 +514,12 @@ async function dispatchToolCall(name, args, { cfg, now, callSelectorApi, fetchIm
       const ctx = obelisk.messages(safeArgs.session_id, {
         messageId: safeArgs.message_id,
         turnIndex: safeArgs.turn_index,
+        fromTurn: safeArgs.from_turn,
+        toTurn: safeArgs.to_turn,
+        since: safeArgs.since,
+        until: safeArgs.until,
+        role: safeArgs.role,
+        grep: safeArgs.grep,
         source: safeArgs.source,
         before: safeArgs.before ?? cfg.cold.contextBefore,
         after: safeArgs.after ?? cfg.cold.contextAfter,
@@ -407,6 +528,24 @@ async function dispatchToolCall(name, args, { cfg, now, callSelectorApi, fetchIm
         includeObelisk,
       });
       return toolResult(ctx ?? { found: false, session_id: safeArgs.session_id });
+    }
+
+    case "memory_fs": {
+      const res = obelisk.fs(safeArgs.path ?? "/", {
+        project: safeArgs.project,
+        file: safeArgs.file,
+        source: safeArgs.source,
+        since: safeArgs.since,
+        until: safeArgs.until,
+        fromTurn: safeArgs.from_turn,
+        toTurn: safeArgs.to_turn,
+        role: safeArgs.role,
+        grep: safeArgs.grep,
+        limit: safeArgs.limit ?? 50,
+        offset: safeArgs.offset ?? 0,
+        includeObelisk,
+      });
+      return toolResult(res);
     }
 
     case "memory_history": {
@@ -435,6 +574,8 @@ async function dispatchToolCall(name, args, { cfg, now, callSelectorApi, fetchIm
           since: safeArgs.since,
           until: safeArgs.until,
           query: safeArgs.query,
+          project: safeArgs.project,
+          file: safeArgs.file,
           limit: safeArgs.limit ?? 20,
           offset: safeArgs.offset ?? 0,
           includeObelisk,
@@ -446,6 +587,10 @@ async function dispatchToolCall(name, args, { cfg, now, callSelectorApi, fetchIm
           contextHint: safeArgs.context ?? "",
           since: safeArgs.since,
           until: safeArgs.until,
+          asOf: safeArgs.as_of,
+          includeSuperseded: Boolean(safeArgs.include_superseded),
+          project: safeArgs.project,
+          file: safeArgs.file,
           sessionId: safeArgs.session_id,
           role: safeArgs.role,
           source: safeArgs.source,
@@ -470,6 +615,12 @@ async function dispatchToolCall(name, args, { cfg, now, callSelectorApi, fetchIm
         const res = obelisk.messages(safeArgs.session_id, {
           messageId: safeArgs.message_id,
           turnIndex: safeArgs.turn_index,
+          fromTurn: safeArgs.from_turn,
+          toTurn: safeArgs.to_turn,
+          since: safeArgs.since,
+          until: safeArgs.until,
+          role: safeArgs.role,
+          grep: safeArgs.grep,
           source: safeArgs.source,
           before: safeArgs.before ?? cfg.cold.contextBefore,
           after: safeArgs.after ?? cfg.cold.contextAfter,
@@ -484,10 +635,32 @@ async function dispatchToolCall(name, args, { cfg, now, callSelectorApi, fetchIm
           tier: safeArgs.tier,
           block: safeArgs.block,
           query: safeArgs.query,
+          activeOnly: Boolean(safeArgs.active_only),
+          asOf: safeArgs.as_of,
+          since: safeArgs.since,
+          until: safeArgs.until,
+          now: now(),
           limit: safeArgs.limit ?? 50,
           includeObelisk,
         });
         return toolResult({ count: memories.length, memories });
+      }
+      if (action === "fs") {
+        const res = obelisk.fs(safeArgs.path ?? "/", {
+          project: safeArgs.project,
+          file: safeArgs.file,
+          source: safeArgs.source,
+          since: safeArgs.since,
+          until: safeArgs.until,
+          fromTurn: safeArgs.from_turn,
+          toTurn: safeArgs.to_turn,
+          role: safeArgs.role,
+          grep: safeArgs.grep,
+          limit: safeArgs.limit ?? 50,
+          offset: safeArgs.offset ?? 0,
+          includeObelisk,
+        });
+        return toolResult(res);
       }
       if (action === "sql") {
         const rows = obelisk.sql(safeArgs.sql, safeArgs.params ?? [], {
@@ -503,11 +676,49 @@ async function dispatchToolCall(name, args, { cfg, now, callSelectorApi, fetchIm
   }
 }
 
+function renderVirtualDirMarkdown(dirResult) {
+  const lines = [`# Raw Conversation Logs: \`${dirResult.path}\``, ""];
+  if (!dirResult.entries?.length) {
+    lines.push("*(empty)*");
+    return `${lines.join("\n")}\n`;
+  }
+  for (const e of dirResult.entries) {
+    if (e.type === "dir") {
+      const meta =
+        e.session_count !== undefined
+          ? `(${e.session_count} sessions, ${e.message_count} msgs${e.project ? ` | ${e.project}` : ""})`
+          : e.description || `(${e.count ?? 0})`;
+      lines.push(`- \`${e.path}\` — ${meta}`);
+    } else {
+      lines.push(
+        `- \`${e.path}\` — ${e.title} (${e.source}, ${e.message_count} turns${e.project ? `, ${e.project}` : ""})`,
+      );
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 function readResource(uri, cfg) {
   if (uri === "memory://compiled/MEMORY.md") {
     const text = fs.existsSync(cfg.compiledMemoryPath)
       ? fs.readFileSync(cfg.compiledMemoryPath, "utf8")
       : "";
+    return { contents: [{ uri, mimeType: "text/markdown", text }] };
+  }
+  if (uri === "memory://logs/index.md" || /^memory:\/\/logs(?:\/.*)?$/i.test(uri)) {
+    const obelisk = createObeliskQueryApi(cfg.archiveDbPath, {
+      obeliskDbPath: cfg.cold.obeliskDbPath,
+    });
+    const rel =
+      uri === "memory://logs/index.md" || uri === "memory://logs" || uri === "memory://logs/"
+        ? "/"
+        : uri.slice("memory://logs".length);
+    const fsRes = obelisk.fs(rel, { limit: 100 });
+    if (fsRes.kind === "not_found") {
+      throw new MemoryError(`log resource not found: ${uri}`);
+    }
+    const text =
+      fsRes.kind === "file" ? fsRes.markdown : renderVirtualDirMarkdown(fsRes);
     return { contents: [{ uri, mimeType: "text/markdown", text }] };
   }
   const match =
@@ -590,6 +801,9 @@ export async function handleMcpMessage(
 
       case "resources/list":
         return ok({ resources: MCP_RESOURCES });
+
+      case "resources/templates/list":
+        return ok({ resourceTemplates: MCP_RESOURCE_TEMPLATES });
 
       case "resources/read": {
         const uri = msg.params?.uri;

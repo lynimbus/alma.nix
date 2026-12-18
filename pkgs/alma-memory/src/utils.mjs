@@ -16,10 +16,52 @@ export const ISO_TIMESTAMP_RE =
 
 const CJK_CHAR_RE = /([\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF])/g;
 const CJK_RUN_RE = /[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]+/g;
-const LATIN_TOKEN_RE = /[a-z0-9][a-z0-9._:/+-]*/gi;
+const LATIN_TOKEN_RE = /(?:~\/|\.{1,2}\/|\/)?[a-z0-9][a-z0-9._:/+-]*/gi;
 const WORD_CHAR_RE = /[\p{L}\p{N}]/u;
 const PURE_SHORT_OR_REPEATED_DIGITS_RE = /^(?:\d{1,3}|(\d)\1+|1234?5?6?)$/;
 const ISO_DATE_IN_QUERY_RE = /\b\d{4}-\d{2}-\d{2}\b/;
+
+const GENERIC_PATH_SEGMENTS = new Set([
+  "src",
+  "pkgs",
+  "pkg",
+  "lib",
+  "bin",
+  "test",
+  "tests",
+  "home",
+  "users",
+  "user",
+  "workspace",
+  "config",
+  "local",
+  "state",
+  "share",
+  "var",
+  "tmp",
+  "etc",
+  "opt",
+  "usr",
+  "mjs",
+  "cjs",
+  "js",
+  "ts",
+  "tsx",
+  "jsx",
+  "json",
+  "md",
+  "nix",
+  "txt",
+  "yml",
+  "yaml",
+  "toml",
+  "sh",
+  "default",
+  "index",
+  "main",
+  "mod",
+  "init",
+]);
 
 export const QUERY_STOPWORDS = new Set([
   // English conversational, chitchat & function words
@@ -1206,6 +1248,8 @@ export function extractQueryConcepts(rawQuery, { maxConcepts = 12 } = {}) {
     strongTechnical = false,
     isQuoted = false,
     isLongCjk = false,
+    isFilePath = false,
+    primaryFileVariants = null,
   }) => {
     const norm = normalizeTokenForStopword(term);
     if (!norm || QUERY_STOPWORDS.has(norm) || CHITCHAT_EXACT_PHRASES.has(norm)) {
@@ -1236,6 +1280,8 @@ export function extractQueryConcepts(rawQuery, { maxConcepts = 12 } = {}) {
       strongTechnical,
       isQuoted,
       isLongCjk,
+      isFilePath,
+      primaryFileVariants,
       len: norm.length,
     });
   };
@@ -1260,8 +1306,9 @@ export function extractQueryConcepts(rawQuery, { maxConcepts = 12 } = {}) {
     }
   }
 
-  // 2. Latin / technical identifiers (including compound sub-parts like `node:sqlite`, `alma-memory`).
-  for (const m of rawQuery.match(LATIN_TOKEN_RE) ?? []) {
+  // 2. Latin / technical identifiers (including compound sub-parts & file paths like `pkgs/alma-memory/src/hot-store.mjs`).
+  for (const rawMatch of rawQuery.match(LATIN_TOKEN_RE) ?? []) {
+    const m = rawMatch.replace(/^(?:~\/|\.{1,2}\/|\/)+/, "");
     if (m.length < 2) continue;
     const norm = normalizeTokenForStopword(m);
     if (!norm || QUERY_STOPWORDS.has(norm) || CHITCHAT_EXACT_PHRASES.has(norm)) continue;
@@ -1269,8 +1316,46 @@ export function extractQueryConcepts(rawQuery, { maxConcepts = 12 } = {}) {
     if (!isCompound && PURE_SHORT_OR_REPEATED_DIGITS_RE.test(norm)) {
       continue;
     }
+    const rawSegs = norm.split("/").filter(Boolean);
+    const isFilePath = m.includes("/") && !/^https?:/i.test(m) && rawSegs.length >= 2;
+
     const subParts = [];
-    if (isCompound) {
+    let primaryFileVariants = null;
+
+    if (isFilePath) {
+      const basename = rawSegs[rawSegs.length - 1];
+      const tail2 = rawSegs.slice(-2).join("/");
+      const dotIdx = basename.lastIndexOf(".");
+      const stem = dotIdx > 0 ? basename.slice(0, dotIdx) : basename;
+      const isGenericStem = GENERIC_PATH_SEGMENTS.has(stem);
+
+      primaryFileVariants = new Set([norm]);
+      if (tail2 && tail2 !== norm) {
+        subParts.push(tail2);
+        primaryFileVariants.add(tail2);
+      }
+      if (!isGenericStem && basename.length >= 2) {
+        subParts.push(basename);
+        primaryFileVariants.add(basename);
+      } else if (basename.length >= 2) {
+        // Keep generic basename (e.g. default.nix) as a non-primary variant so it can pair with a non-generic dir.
+        subParts.push(basename);
+      }
+      if (stem.length >= 4 && !isGenericStem && /[-_.]/.test(stem)) {
+        subParts.push(stem);
+      }
+      for (const seg of rawSegs.slice(0, -1)) {
+        const cleanSeg = seg.replace(/^\.+/, "");
+        if (
+          cleanSeg.length >= 3 &&
+          !GENERIC_PATH_SEGMENTS.has(cleanSeg) &&
+          !QUERY_STOPWORDS.has(cleanSeg) &&
+          !PURE_SHORT_OR_REPEATED_DIGITS_RE.test(cleanSeg)
+        ) {
+          subParts.push(cleanSeg);
+        }
+      }
+    } else if (isCompound) {
       for (const part of m.split(/[:._/-]+/)) {
         const np = normalizeTokenForStopword(part);
         if (
@@ -1289,9 +1374,11 @@ export function extractQueryConcepts(rawQuery, { maxConcepts = 12 } = {}) {
     addConcept({
       term: norm,
       variants: subParts,
-      priority: isCompound ? 3 : 2,
+      priority: isFilePath ? 4 : isCompound ? 3 : 2,
       specific: isSpecific,
       strongTechnical,
+      isFilePath,
+      primaryFileVariants,
     });
   }
 
@@ -1495,6 +1582,22 @@ export function evaluateConceptMatch(contentText, titleText, rawQuery, { relaxed
       }
     }
 
+    if (concept.isFilePath) {
+      const hitPrimary = hitVariants.some((v) => concept.primaryFileVariants?.has(v));
+      if (hitPrimary || hitVariants.length >= 2) {
+        matchedConcepts += 1;
+        if (hitPrimary) {
+          specificMatches += 1;
+          strongTechnicalMatches += 1;
+        }
+        if (variantInTitle) titleHit = true;
+        matchedTerms.push(
+          hitVariants.find((v) => concept.primaryFileVariants?.has(v)) ?? hitVariants[0],
+        );
+      }
+      continue;
+    }
+
     // Long unpunctuated CJK phrases (>4 chars) require >= 2 distinct 2-gram hits so a single
     // accidental 2-gram like "笔记" cannot match unrelated messages.
     const requiredVariants = concept.isLongCjk && subVariants.length >= 2 ? 2 : 1;
@@ -1571,12 +1674,133 @@ export function buildRelaxedFtsQuery(rawQuery, { maxTerms = 10, segmentCjk = tru
       for (let i = 0; i < c.variants.length; i += 2) {
         pushTerm(c.variants[i]);
       }
+    } else if (c.isFilePath) {
+      pushTerm(c.term);
+      for (const pv of c.primaryFileVariants ?? []) {
+        pushTerm(pv);
+      }
+      // For generic basenames (e.g. pkgs/alma-memory/default.nix), also allow basename recall
+      // which is then strictly verified by `evaluateConceptMatch` (requiring dir+basename).
+      for (const v of c.variants) {
+        if (v.includes(".")) {
+          pushTerm(v);
+        }
+      }
     } else {
       pushTerm(c.term);
     }
   }
 
   return clauses.join(" OR ");
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Parse a user-supplied file path filter (e.g. `pkgs/alma-memory/src/hot-store.mjs`,
+ * `~/.config/alma/mcp.json`, or `hot-store.mjs`) into deterministic matching patterns
+ * and FTS5 recall terms.
+ */
+export function extractFileMatchPatterns(rawFile) {
+  if (rawFile === null || rawFile === undefined || rawFile === "") {
+    return null;
+  }
+  const cleaned = String(rawFile)
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, "")
+    .replaceAll("\\", "/")
+    .replace(/^(?:~\/|\.{1,2}\/|\/)+/, "")
+    .replace(/\/+$/, "");
+
+  if (!cleaned) {
+    throw new MemoryValidationError("file filter cannot be empty");
+  }
+
+  const normalized = cleaned.toLowerCase();
+  const segs = normalized.split("/").filter(Boolean);
+  if (segs.length === 0) {
+    throw new MemoryValidationError(`invalid file filter: ${JSON.stringify(rawFile)}`);
+  }
+
+  const basename = segs[segs.length - 1];
+  const dotIdx = basename.lastIndexOf(".");
+  const stem = dotIdx > 0 ? basename.slice(0, dotIdx) : basename;
+  const tail2 = segs.length >= 2 ? segs.slice(-2).join("/") : null;
+  const isGenericBasename = GENERIC_PATH_SEGMENTS.has(stem);
+  const nonGenericDirs = segs
+    .slice(0, -1)
+    .map((s) => s.replace(/^\.+/, ""))
+    .filter((s) => s.length >= 2 && !GENERIC_PATH_SEGMENTS.has(s));
+
+  const ftsTerms = [];
+  const seen = new Set();
+  for (const t of [normalized, tail2, basename]) {
+    if (t && !seen.has(t)) {
+      seen.add(t);
+      ftsTerms.push(t);
+    }
+  }
+
+  return {
+    raw: String(rawFile).trim(),
+    normalized,
+    segs,
+    basename,
+    stem,
+    tail2,
+    isGenericBasename,
+    nonGenericDirs,
+    ftsTerms,
+  };
+}
+
+function hasBoundaryMatch(haystack, needle) {
+  if (!needle || !haystack.includes(needle)) {
+    return false;
+  }
+  const re = new RegExp(`(?:^|[^a-z0-9_-])${escapeRegExp(needle)}(?:$|[^a-z0-9_-])`, "i");
+  return re.test(haystack);
+}
+
+/**
+ * Verify whether a message/session references a file path described by `extractFileMatchPatterns`.
+ * Prevents generic filenames like `pkgs/alma-memory/default.nix` from false-matching unrelated
+ * packages' `default.nix` while allowing specific filenames like `hot-store.mjs` to match directly.
+ */
+export function matchesFileReference(contentText, titleText = "", projectText = "", patterns) {
+  if (!patterns) {
+    return true;
+  }
+  const combined = [contentText, titleText, projectText]
+    .filter(Boolean)
+    .join("\n")
+    .replaceAll("\\", "/")
+    .toLowerCase();
+  if (!combined) {
+    return false;
+  }
+
+  if (combined.includes(patterns.normalized)) {
+    return true;
+  }
+  if (patterns.tail2 && combined.includes(patterns.tail2)) {
+    return true;
+  }
+  if (!patterns.isGenericBasename) {
+    return hasBoundaryMatch(combined, patterns.basename);
+  }
+  if (patterns.segs.length === 1) {
+    return hasBoundaryMatch(combined, patterns.basename);
+  }
+  if (!hasBoundaryMatch(combined, patterns.basename)) {
+    return false;
+  }
+  if (patterns.nonGenericDirs.length === 0) {
+    return true;
+  }
+  return patterns.nonGenericDirs.some((dir) => combined.includes(dir));
 }
 
 export function atomicWriteText(targetPath, content, { renameSync = fs.renameSync } = {}) {

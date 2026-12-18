@@ -8,8 +8,8 @@ Standalone Nix flake for packaging **Alma**, daily backups (`alma-backup`), and 
 - `alma-desktop` (`x86_64-linux`): Desktop GUI entry point (`meta.mainProgram = "alma-desktop"`).
 - `alma-backup`: Incremental whitelist sync + `sqlite3 .backup` snapshot to Git (`ALMA_BACKUP_REPO`, `ALMA_BACKUP_BRANCH`). Excludes nested `.git` directories inside `memory/`.
 - `alma-memory`: Zero-dependency Node 24 ESM tiered memory engine (`alma-memory` CLI + `alma-memory-mcp` stdio MCP server):
-  - **Hot Layer (Letta Code Memory Blocks + MemFS)**: Ultra-thin Markdown blocks under `~/.config/alma/memory/system/{profile,preferences,decisions}.md` tracked by Git (auto-commit on every update, `history` & non-destructive `rollback`), mandatory ISO-8601 timestamps, explicit override/invalidation (`key` overwrite, `supersedes`, `retire`), automatic staleness/expiry/budget sinking into `memory/archive/*.md`, compiled into `~/.config/alma/MEMORY.md` with natural-use injection instructions.
-  - **Cold Layer (Lossless Archive + FTS5 + Obelisk Federation + Relevance Selector)**: Uses Node 24 built-in `node:sqlite` + FTS5 (`~/.local/state/alma-memory/archive.sqlite`) to losslessly archive raw `chat_threads.db` turns (CJK + English search, keyword + time-range filtering, verbatim surrounding turns), exposes an Obelisk-compatible query API (`overview` / `sessions` / `search` / `messages` / `memories` / read-only `sql`), automatically federates read-only with an external `obelisk.sqlite` (`cold.obeliskDbPath`), and runs a Claude Code `memorySelector`-inspired lightweight relevance filter & summary (fast LLM side-query with zero-network heuristic fallback).
+  - **Hot Layer (Letta Code Memory Blocks + MemFS + Temporal Validity)**: Ultra-thin Markdown blocks under `~/.config/alma/memory/system/{profile,preferences,decisions,working_state}.md` tracked by Git (auto-commit on every update, `history` & non-destructive `rollback`), mandatory ISO-8601 timestamps with `[valid_from, valid_until)` validity intervals and supersession conflict isolation (`key` overwrite, `supersedes`, `retire`, `--as-of` point-in-time projection), automatic staleness/expiry/budget sinking into `memory/archive/*.md`, compiled into `~/.config/alma/MEMORY.md` with natural-use injection instructions.
+  - **Cold Layer (Lossless Archive + FTS5 + Obelisk Federation + Virtual Log FS + Relevance Selector)**: Uses Node 24 built-in `node:sqlite` + FTS5 (`~/.local/state/alma-memory/archive.sqlite`) to losslessly archive raw `chat_threads.db` turns (CJK + English + file-path/project search, keyword + time-range filtering, verbatim surrounding turns), projects raw episodic logs as a virtual filesystem (`ls` / `cat` / MCP `memory_fs` / `memory://logs/...`), exposes an Obelisk-compatible query API (`overview` / `sessions` / `search` / `messages` / `memories` / `fs` / read-only `sql`), automatically federates read-only with an external `obelisk.sqlite` (`cold.obeliskDbPath`), and runs a Claude Code `memorySelector`-inspired lightweight relevance filter & conflict-isolated summary (fast LLM side-query with zero-network heuristic fallback).
 - `default`: `alma` on `x86_64-linux`, `alma-memory` on other Unix platforms.
 
 ## Home Manager Integration
@@ -122,8 +122,14 @@ node pkgs/alma-memory/bin/alma-memory.mjs sync --dry-run
 # Run full sync (cold lossless archive + hot MemFS distillation + Git commit + MEMORY.md compile)
 node pkgs/alma-memory/bin/alma-memory.mjs sync
 
-# Search cold lossless FTS5 archive with verbatim surrounding turns
+# Search cold lossless FTS5 archive by keyword, file path, project, or historical point in time
 node pkgs/alma-memory/bin/alma-memory.mjs search "热冷分层" --since 2026-12-01 --before 2 --after 2
+node pkgs/alma-memory/bin/alma-memory.mjs search --file pkgs/alma-memory/src/hot-store.mjs --project alma.nix
+node pkgs/alma-memory/bin/alma-memory.mjs blocks --as-of 2026-12-09
+
+# Browse and read raw archived conversation logs like a virtual filesystem
+node pkgs/alma-memory/bin/alma-memory.mjs ls /dates/2026-12-10
+node pkgs/alma-memory/bin/alma-memory.mjs cat /dates/2026-12-10/alma/<session_id>.md#L0-L15 --grep FTS5
 
 # Manually set / explicitly override a hot decision (auto Git commit + MEMORY.md compile)
 node pkgs/alma-memory/bin/alma-memory.mjs set --block decisions --key memory-arch --content "采用热冷分层记忆架构"

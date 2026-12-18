@@ -10,7 +10,13 @@ import { createObeliskQueryApi } from "./cold-store.mjs";
 import { resolveConfig } from "./config.mjs";
 import { MemoryError } from "./errors.mjs";
 import { getMemoryHistory } from "./git-store.mjs";
-import { ALL_HOT_BLOCKS, formatHotEntryLine, isRollingBlock, loadHotState } from "./hot-store.mjs";
+import {
+  ALL_HOT_BLOCKS,
+  formatHotEntryLine,
+  isRollingBlock,
+  loadHotState,
+  projectHotBlocksAsOf,
+} from "./hot-store.mjs";
 import { startMcpServer } from "./mcp.mjs";
 import { searchColdWithSelector } from "./selector.mjs";
 import {
@@ -55,9 +61,11 @@ Commands:
   blocks [block]        Show active hot blocks (profile | preferences | decisions | working_state)
   set                   Add or explicitly override a hot block entry (auto Git commit)
   retire                Explicitly invalidate and sink a hot block entry to archive/
-  search [query]        Search cold FTS5 archive by keyword & time range with verbatim surrounding turns
-  context               Fetch verbatim surrounding turns for a session/message/turn
-  obelisk <action>      Obelisk-compatible query CLI (overview|sessions|search|messages|memories|sql)
+  search [query]        Search cold FTS5 archive by keyword, file path, project, or time range
+  context               Fetch verbatim surrounding turns or slice a session by turn/time/grep
+  ls [virtual-path]     Browse raw archived conversation logs like a filesystem (/, /dates/YYYY-MM-DD, /projects/<name>)
+  cat <path-or-session> Read a raw archived session log directly (supports #L<start>-L<end>, --from-turn/--to-turn, --grep)
+  obelisk <action>      Obelisk-compatible query CLI (overview|sessions|search|messages|memories|fs|sql)
   history               Show Git commit history for hot memory blocks
   rollback <commit>     Safely restore hot blocks to a previous Git commit and recompile MEMORY.md
   migrate               Import legacy monolithic MEMORY.md into hot MemFS blocks
@@ -131,6 +139,7 @@ export function parseCli(argv = process.argv.slice(2)) {
       key: { type: "string" },
       content: { type: "string" },
       timestamp: { type: "string" },
+      "valid-from": { type: "string" },
       supersedes: { type: "string", multiple: true },
       expires: { type: "string" },
       pinned: { type: "boolean", default: false },
@@ -138,16 +147,24 @@ export function parseCli(argv = process.argv.slice(2)) {
       reason: { type: "string" },
       force: { type: "boolean", default: false },
       archived: { type: "boolean", default: false },
+      "as-of": { type: "string" },
+      "include-superseded": { type: "boolean", default: false },
+      "active-only": { type: "boolean", default: false },
       commit: { type: "boolean", default: false },
       "legacy-memory": { type: "string" },
 
-      // Cold search / Obelisk & selector options
+      // Cold search / Obelisk / virtual log FS & selector options
       query: { type: "string" },
       since: { type: "string" },
       until: { type: "string" },
+      project: { type: "string" },
+      file: { type: "string" },
       session: { type: "string" },
       message: { type: "string" },
       turn: { type: "string" },
+      "from-turn": { type: "string" },
+      "to-turn": { type: "string" },
+      grep: { type: "string" },
       role: { type: "string" },
       tier: { type: "string" },
       target: { type: "string" },
@@ -382,10 +399,38 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
     case "blocks": {
       const state = loadHotState(cfg.memoryDir, cfg.hot);
       const targetBlock = args[0] ?? values.block ?? null;
-      const selected = targetBlock ? [targetBlock] : ALL_HOT_BLOCKS;
       if (targetBlock && !ALL_HOT_BLOCKS.includes(targetBlock)) {
         throw new MemoryError(`unknown block: ${targetBlock}`);
       }
+      if (values["as-of"]) {
+        const projected = projectHotBlocksAsOf(state, values["as-of"], { hotConfig: cfg.hot });
+        const selected = targetBlock
+          ? [targetBlock].filter((b) => !isRollingBlock(b))
+          : Object.keys(projected.blocks);
+        if (values.json) {
+          const out = { as_of: projected.as_of, blocks: {} };
+          for (const b of selected) {
+            out.blocks[b] = projected.blocks[b];
+          }
+          log(JSON.stringify(out, null, 2));
+        } else {
+          log(`# Hot Memory Snapshot (as_of=${projected.as_of})`);
+          for (const b of selected) {
+            const blk = projected.blocks[b];
+            log(`## ${b} (${blk.meta.title}) [${blk.entries.length}]`);
+            if (blk.entries.length === 0) {
+              log("  (empty)");
+            } else {
+              for (const e of blk.entries) {
+                const span = `${e.valid_from}..${e.valid_until ?? "present"}`;
+                log(`  - [${e.key}] (${span} | ${e.tier}) ${e.content}`);
+              }
+            }
+          }
+        }
+        return 0;
+      }
+      const selected = targetBlock ? [targetBlock] : ALL_HOT_BLOCKS;
       if (values.json) {
         const out = {};
         for (const b of selected) {
@@ -431,6 +476,7 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
           key: values.key,
           content: values.content ?? args.join(" "),
           timestamp: values.timestamp,
+          valid_from: values["valid-from"],
           supersedes,
           expires_at: values.expires,
           pinned: values.pinned,
@@ -475,6 +521,10 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
         contextHint: values["context-hint"] ?? "",
         since: values.since,
         until: values.until,
+        asOf: values["as-of"],
+        includeSuperseded: values["include-superseded"],
+        project: values.project,
+        file: values.file,
         sessionId: values.session,
         role: values.role,
         source: values.source,
@@ -511,6 +561,12 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
       const ctx = obelisk.messages(sessionId, {
         messageId: values.message ?? null,
         turnIndex: values.turn !== undefined ? parseIntOpt(values.turn, "turn") : null,
+        fromTurn: values["from-turn"] !== undefined ? parseIntOpt(values["from-turn"], "from-turn") : null,
+        toTurn: values["to-turn"] !== undefined ? parseIntOpt(values["to-turn"], "to-turn") : null,
+        since: values.since ?? null,
+        until: values.until ?? null,
+        role: values.role ?? null,
+        grep: values.grep ?? null,
         source: values.source,
         before: values.before !== undefined ? parseIntOpt(values.before, "before") : cfg.cold.contextBefore,
         after: values.after !== undefined ? parseIntOpt(values.after, "after") : cfg.cold.contextAfter,
@@ -533,10 +589,63 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
       return 0;
     }
 
+    case "ls":
+    case "cat": {
+      const targetPath = args[0] ?? (command === "ls" ? "/" : null);
+      if (command === "cat" && !targetPath) {
+        throw new MemoryError("cat requires a virtual log path or session ID");
+      }
+      const obelisk = createObeliskQueryApi(cfg.archiveDbPath, {
+        obeliskDbPath: cfg.cold.obeliskDbPath,
+      });
+      const fsRes = obelisk.fs(targetPath, {
+        project: values.project,
+        file: values.file,
+        source: values.source,
+        since: values.since,
+        until: values.until,
+        fromTurn: values["from-turn"] !== undefined ? parseIntOpt(values["from-turn"], "from-turn") : null,
+        toTurn: values["to-turn"] !== undefined ? parseIntOpt(values["to-turn"], "to-turn") : null,
+        role: values.role,
+        grep: values.grep,
+        limit: values.limit ? parseIntOpt(values.limit, "limit") : 50,
+        offset: values.offset ? parseIntOpt(values.offset, "offset") : 0,
+        includeObelisk: resolveIncludeObeliskFlag(values),
+      });
+      if (fsRes.kind === "not_found") {
+        throw new MemoryError(`log path or session not found: ${targetPath}`);
+      }
+      if (values.json) {
+        log(JSON.stringify(fsRes, null, 2));
+      } else if (fsRes.kind === "file") {
+        log(fsRes.markdown.trimEnd());
+      } else {
+        log(`# ${fsRes.path}`);
+        if (!fsRes.entries?.length) {
+          log("  (empty)");
+        } else {
+          for (const e of fsRes.entries) {
+            if (e.type === "dir") {
+              const info =
+                e.session_count !== undefined
+                  ? `(${e.session_count} sessions, ${e.message_count} msgs${e.project ? ` | ${e.project}` : ""})`
+                  : e.description || `(${e.count ?? 0})`;
+              log(`  ${e.path}  ${info}`);
+            } else {
+              log(
+                `  ${e.path}  [${e.source} | ${e.message_count} turns${e.project ? ` | ${e.project}` : ""}] ${e.title}`,
+              );
+            }
+          }
+        }
+      }
+      return 0;
+    }
+
     case "obelisk": {
       const action = args[0];
       if (!action) {
-        throw new MemoryError("obelisk requires an action: overview|sessions|search|messages|memories|sql");
+        throw new MemoryError("obelisk requires an action: overview|sessions|search|messages|memories|fs|sql");
       }
       const obelisk = createObeliskQueryApi(cfg.archiveDbPath, {
         obeliskDbPath: cfg.cold.obeliskDbPath,
@@ -550,6 +659,8 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
           source: values.source,
           since: values.since,
           until: values.until,
+          project: values.project,
+          file: values.file,
           query: values.query ?? args.slice(1).join(" "),
           limit: values.limit ? parseIntOpt(values.limit, "limit") : 20,
           offset: values.offset ? parseIntOpt(values.offset, "offset") : 0,
@@ -560,6 +671,10 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
           contextHint: values["context-hint"] ?? "",
           since: values.since,
           until: values.until,
+          asOf: values["as-of"],
+          includeSuperseded: values["include-superseded"],
+          project: values.project,
+          file: values.file,
           sessionId: values.session,
           role: values.role,
           source: values.source,
@@ -584,6 +699,12 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
         result = obelisk.messages(values.session ?? args[1], {
           messageId: values.message ?? null,
           turnIndex: values.turn !== undefined ? parseIntOpt(values.turn, "turn") : null,
+          fromTurn: values["from-turn"] !== undefined ? parseIntOpt(values["from-turn"], "from-turn") : null,
+          toTurn: values["to-turn"] !== undefined ? parseIntOpt(values["to-turn"], "to-turn") : null,
+          since: values.since ?? null,
+          until: values.until ?? null,
+          role: values.role ?? null,
+          grep: values.grep ?? null,
           source: values.source,
           before: values.before !== undefined ? parseIntOpt(values.before, "before") : cfg.cold.contextBefore,
           after: values.after !== undefined ? parseIntOpt(values.after, "after") : cfg.cold.contextAfter,
@@ -596,7 +717,27 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
           tier: values.tier,
           block: values.block,
           query: values.query ?? args.slice(1).join(" "),
+          activeOnly: values["active-only"],
+          asOf: values["as-of"],
+          since: values.since,
+          until: values.until,
+          now: now(),
           limit: values.limit ? parseIntOpt(values.limit, "limit") : 50,
+          includeObelisk,
+        });
+      } else if (action === "fs") {
+        result = obelisk.fs(args[1] ?? "/", {
+          project: values.project,
+          file: values.file,
+          source: values.source,
+          since: values.since,
+          until: values.until,
+          fromTurn: values["from-turn"] !== undefined ? parseIntOpt(values["from-turn"], "from-turn") : null,
+          toTurn: values["to-turn"] !== undefined ? parseIntOpt(values["to-turn"], "to-turn") : null,
+          role: values.role,
+          grep: values.grep,
+          limit: values.limit ? parseIntOpt(values.limit, "limit") : 50,
+          offset: values.offset ? parseIntOpt(values.offset, "offset") : 0,
           includeObelisk,
         });
       } else if (action === "sql") {

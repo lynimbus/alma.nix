@@ -512,3 +512,140 @@ test("heuristic selector and structured memory filter enforce concept coverage a
   assert.equal(keptStructured.length, 1);
   assert.equal(keptStructured[0].id, "hot:decisions:proxy");
 });
+
+test("conflict isolation suppresses superseded structured memories by default and labels superseded cold source turns", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "alma-mem-selector-conflict-"));
+  try {
+    const almaDir = path.join(tmp, "alma");
+    const stateDir = path.join(tmp, "state");
+    fs.mkdirSync(almaDir, { recursive: true });
+
+    const cfg = resolveConfig({
+      ignoreConfigFile: true,
+      almaDir,
+      stateDir,
+      cold: { selector: { mode: "heuristic", maxSelected: 5, minScore: 0.15 } },
+    });
+
+    const { applyHotPatch, createEmptyHotState } = await import("../src/hot-store.mjs");
+    const { syncHotStateToColdMemories } = await import("../src/cold-store.mjs");
+
+    // Seed old and new conversation turns.
+    withColdDb(cfg.archiveDbPath, (db) => {
+      ingestIntoColdArchive(db, {
+        sessions: [
+          {
+            id: "s-old",
+            source: "alma",
+            title: "早期同步方案",
+            created_at: "2026-12-08T01:00:00Z",
+            updated_at: "2026-12-08T01:05:00Z",
+          },
+          {
+            id: "s-new",
+            source: "alma",
+            title: "新版记忆架构",
+            created_at: "2026-12-10T09:00:00Z",
+            updated_at: "2026-12-10T09:05:00Z",
+          },
+        ],
+        messages: [
+          {
+            id: "m-old",
+            session_id: "s-old",
+            role: "user",
+            content: "我们决定记忆引擎采用 legacy-sync 单文件方案。",
+            created_at: "2026-12-08T01:00:00Z",
+          },
+          {
+            id: "m-new",
+            session_id: "s-new",
+            role: "user",
+            content: "今天推翻 legacy-sync，记忆引擎统一升级为热冷分层方案。",
+            created_at: "2026-12-10T09:00:00Z",
+          },
+        ],
+      });
+
+      const s1 = applyHotPatch(
+        createEmptyHotState(),
+        {
+          upserts: [
+            {
+              block: "decisions",
+              key: "mem-engine",
+              content: "记忆引擎采用 legacy-sync 单文件方案。",
+              observed_at: "2026-12-08T01:00:00Z",
+              source: "s-old/m-old",
+            },
+          ],
+        },
+        { now: "2026-12-08T02:00:00Z" },
+      );
+      const s2 = applyHotPatch(
+        s1.state,
+        {
+          upserts: [
+            {
+              block: "decisions",
+              key: "mem-engine",
+              content: "记忆引擎已升级为热冷分层方案，废除 legacy-sync。",
+              observed_at: "2026-12-10T09:00:00Z",
+              source: "s-new/m-new",
+            },
+          ],
+        },
+        { now: "2026-12-10T10:00:00Z" },
+      );
+      syncHotStateToColdMemories(db, s2.state, { now: new Date("2026-12-11T00:00:00Z") });
+    });
+
+    const api = createObeliskQueryApi(cfg.archiveDbPath);
+
+    // 1. Default search isolates out the superseded archive memory and labels/downweights `s-old/m-old`.
+    const currentRes = await searchColdWithSelector(api, "记忆引擎 legacy-sync", cfg, {
+      includeMemories: true,
+      now: new Date("2026-12-11T00:00:00Z"),
+    });
+    const structuredIds = currentRes.memories.filter((m) => m.tier !== "cold").map((m) => m.id);
+    assert.deepEqual(structuredIds, ["hot:decisions:mem-engine"]);
+    assert.equal(
+      currentRes.memories.some((m) => m.id.startsWith("archive:decisions:mem-engine")),
+      false,
+    );
+    // Cold hit from `s-new/m-new` ranks ahead of superseded `s-old/m-old`.
+    assert.equal(currentRes.hits[0].match.message_id, "m-new");
+    const oldColdHit = currentRes.hits.find((h) => h.match.message_id === "m-old");
+    if (oldColdHit) {
+      assert.equal(oldColdHit.conflict.superseded_by, "decisions:mem-engine");
+      const oldMem = currentRes.memories.find((m) => m.message_id === "m-old");
+      assert.match(oldMem.content, /历史旧记录/);
+    }
+
+    // 2. Point-in-time `asOf: "2026-12-09"` returns ONLY the Dec 8 historical fact & turn (never Dec 10!).
+    const pastRes = await searchColdWithSelector(api, "记忆引擎", cfg, {
+      includeMemories: true,
+      asOf: "2026-12-09",
+      now: new Date("2026-12-11T00:00:00Z"),
+    });
+    assert.ok(pastRes.memories.some((m) => m.id === "archive:decisions:mem-engine:0"));
+    assert.equal(pastRes.memories.some((m) => m.id === "hot:decisions:mem-engine"), false);
+    assert.deepEqual(
+      pastRes.hits.map((h) => h.match.message_id),
+      ["m-old"],
+    );
+
+    // 3. Explicit `includeSuperseded: true` surfaces both active & superseded lineage with validity spans.
+    const fullRes = await searchColdWithSelector(api, "记忆引擎", cfg, {
+      includeMemories: true,
+      includeSuperseded: true,
+      now: new Date("2026-12-11T00:00:00Z"),
+    });
+    assert.ok(fullRes.memories.some((m) => m.id === "hot:decisions:mem-engine"));
+    const oldLineage = fullRes.memories.find((m) => m.id === "archive:decisions:mem-engine:0");
+    assert.ok(oldLineage);
+    assert.match(oldLineage.content, /valid 2026-12-08\.\.2026-12-10 -> superseded by decisions:mem-engine/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

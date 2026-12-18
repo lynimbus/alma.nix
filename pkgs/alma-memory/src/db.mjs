@@ -169,6 +169,44 @@ export function extractRawMessage(rawMessage) {
   return { role, text: cleanMessageText(fragments.join("\n")), model };
 }
 
+function extractProjectAndBranchFromMeta(rawMeta, colProject, colBranch) {
+  let project =
+    typeof colProject === "string" && colProject.trim() ? colProject.trim() : null;
+  let gitBranch =
+    typeof colBranch === "string" && colBranch.trim() ? colBranch.trim() : null;
+
+  if ((!project || !gitBranch) && typeof rawMeta === "string" && rawMeta.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(rawMeta);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        if (!project) {
+          const candidate =
+            parsed.project ??
+            parsed.cwd ??
+            parsed.workspacePath ??
+            parsed.workspace ??
+            parsed.workingDirectory ??
+            null;
+          if (typeof candidate === "string" && candidate.trim()) {
+            project = candidate.trim();
+          }
+        }
+        if (!gitBranch) {
+          const branchCandidate =
+            parsed.git_branch ?? parsed.gitBranch ?? parsed.branch ?? null;
+          if (typeof branchCandidate === "string" && branchCandidate.trim()) {
+            gitBranch = branchCandidate.trim();
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed metadata JSON.
+    }
+  }
+
+  return { project, gitBranch };
+}
+
 /**
  * Fetch incremental messages losslessly (no text truncation!) from Alma's chat_threads.db.
  * Stops advancing the cursor before any still-streaming (`is_generating = 1`) thread,
@@ -182,6 +220,14 @@ export function fetchAlmaMessagesLossless(
   const { threadCols, msgCols } = inspectAlmaSchema(db);
   const titleExpr = threadCols.has("title") ? "COALESCE(t.title, '')" : "''";
   const threadModelExpr = threadCols.has("model") ? "t.model" : "NULL";
+  const threadProjectExpr = threadCols.has("project")
+    ? "t.project"
+    : threadCols.has("cwd")
+      ? "t.cwd"
+      : threadCols.has("workspace_path")
+        ? "t.workspace_path"
+        : "NULL";
+  const threadBranchExpr = threadCols.has("git_branch") ? "t.git_branch" : "NULL";
   const threadCreatedExpr = threadCols.has("created_at") ? "t.created_at" : "m.created_at";
   const threadUpdatedExpr = threadCols.has("updated_at") ? "t.updated_at" : "m.created_at";
   const threadMetaExpr = threadCols.has("metadata") ? "COALESCE(t.metadata, '{}')" : "'{}'";
@@ -214,6 +260,8 @@ export function fetchAlmaMessagesLossless(
       ${msgMetaExpr} AS message_metadata,
       ${titleExpr} AS thread_title,
       ${threadModelExpr} AS thread_model,
+      ${threadProjectExpr} AS thread_project,
+      ${threadBranchExpr} AS thread_git_branch,
       ${threadCreatedExpr} AS thread_created_at,
       ${threadUpdatedExpr} AS thread_updated_at,
       ${threadMetaExpr} AS thread_metadata,
@@ -256,11 +304,19 @@ export function fetchAlmaMessagesLossless(
       "thread_updated_at",
     );
 
+    const { project: threadProject, gitBranch: threadBranch } = extractProjectAndBranchFromMeta(
+      row.thread_metadata,
+      row.thread_project,
+      row.thread_git_branch,
+    );
+
     if (!sessions.has(row.thread_id)) {
       sessions.set(row.thread_id, {
         id: row.thread_id,
         source: "alma",
         title: row.thread_title || "",
+        project: threadProject,
+        git_branch: threadBranch,
         created_at: row.thread_created_at || row.created_at,
         created_at_ms: threadCreatedDt.getTime(),
         updated_at: row.thread_updated_at || row.created_at,
@@ -275,6 +331,12 @@ export function fetchAlmaMessagesLossless(
       }
       if (row.thread_title) {
         existing.title = row.thread_title;
+      }
+      if (threadProject && !existing.project) {
+        existing.project = threadProject;
+      }
+      if (threadBranch && !existing.git_branch) {
+        existing.git_branch = threadBranch;
       }
     }
 

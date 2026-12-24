@@ -35,25 +35,9 @@
   pango,
   shared-mime-info,
   wtype,
-  # The release archive is the only source: it carries the native shell, the
-  # node server with its prebuilt native modules, and the renderer bundle, none
-  # of which is built here. Flake builds pass version, url and the archive's
-  # sha512 hash parsed from the locked alma-release input; defaults keep
-  # standalone callPackage working.
-  version ? "0.4.1906",
-  url ? "https://github.com/yetone/alma-releases/releases/download/v${version}/alma-${version}-linux-x64.zip",
-  sha256 ? null,
-  hash ? "sha256-EECmw5yj4yM9qkHCGbOPw+pQ7SXqr2kd56cclQZu7II=",
 }:
 
 let
-  src = fetchurl (
-    {
-      inherit url;
-    }
-    // (if sha256 != null then { inherit sha256; } else { inherit hash; })
-  );
-
   # The release's two big binaries need different patchelf: 0.15.2 writes a
   # --set-rpath into the ~77MB Go shell that leaves it dying with SIGSEGV,
   # while patchelfUnstable (0.19.x) rewrites it cleanly; on the ~121MB node
@@ -95,9 +79,17 @@ let
     gst-libav
   ];
 in
-stdenvNoCC.mkDerivation {
+stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "alma";
-  inherit version src;
+  version = "0.4.3038";
+
+  # The release archive is the only source: it carries the native shell, the
+  # node server with its prebuilt native modules, and the renderer bundle, none
+  # of which is built here. Pinned to the immutable GitHub Release tag URL.
+  src = fetchurl {
+    url = "https://github.com/yetone/alma-releases/releases/download/v${finalAttrs.version}/alma-${finalAttrs.version}-linux-x64.zip";
+    hash = "sha256-tzbcDt1YlLEYI8/m2D7KvfKIbexVL9Ry6PXfvi6Urdw=";
+  };
 
   # The zip holds one top-level `Alma` directory with the release's layout,
   # the same files the .deb installs under /opt/alma.
@@ -247,19 +239,17 @@ stdenvNoCC.mkDerivation {
   # Upstream shares yetone/alma-releases across desktop (v0.4.x) and mobile
   # (android-v6.x) releases; restrict nix-update to desktop tags.
   passthru.bump = [
-    "--version-regex=^v([0-9.]+)$"
+    "--version-regex=^v(0\\.4\\.[0-9]+)$"
     "--build"
   ];
 
   meta = {
     description = "Agent harness and GUI client for Claude Code, Codex, Antigravity and pi";
     homepage = "https://alma.now";
-    changelog = "https://github.com/yetone/alma-releases/releases/tag/v${version}";
-    # The download is free but the app itself ships under a custom licence with
-    # no source, so nixpkgs has no free licence to name.
-    license = lib.licenses.unfree;
+    changelog = "https://github.com/yetone/alma-releases/releases/tag/v${finalAttrs.version}";
+    license = lib.licenses.mit;
     mainProgram = "alma";
     platforms = [ "x86_64-linux" ];
     sourceProvenance = [ lib.sourceTypes.binaryNativeCode ];
   };
-}
+})

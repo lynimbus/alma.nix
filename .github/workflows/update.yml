@@ -1,0 +1,137 @@
+name: Update Alma
+
+on:
+  schedule:
+    # Run daily at 02:00 UTC (10:00 CST)
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-alma
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v30
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Check latest Alma desktop release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          current_version="$(sed -nE 's/^[[:space:]]*version = "([^"]+)";/\1/p' pkgs/alma.nix | head -n1)"
+          if [[ -z "$current_version" ]]; then
+            echo "Failed to parse current version from pkgs/alma.nix" >&2
+            exit 1
+          fi
+
+          latest_version="$(
+            gh api "repos/yetone/alma-releases/releases?per_page=30" | python3 -c '
+          import json, re, sys
+
+          releases = json.load(sys.stdin)
+          pattern = re.compile(r"^v(0\.4\.[0-9]+)$")
+          candidates = []
+          for r in releases:
+              if r.get("draft") or r.get("prerelease"):
+                  continue
+              m = pattern.match(r.get("tag_name") or "")
+              if not m:
+                  continue
+              ver = m.group(1)
+              asset_name = f"alma-{ver}-linux-x64.zip"
+              if any(a.get("name") == asset_name for a in r.get("assets", [])):
+                  candidates.append((tuple(int(x) for x in ver.split(".")), ver))
+          if not candidates:
+              sys.exit(1)
+          candidates.sort(reverse=True)
+          print(candidates[0][1])
+          '
+          )"
+
+          echo "Current version: $current_version"
+          echo "Latest desktop version: $latest_version"
+          echo "current=$current_version" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest_version" >> "$GITHUB_OUTPUT"
+          if [[ "$current_version" == "$latest_version" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Update pkgs/alma.nix version and hash
+        if: steps.release.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          version="${{ steps.release.outputs.latest }}"
+          url="https://github.com/yetone/alma-releases/releases/download/v${version}/alma-${version}-linux-x64.zip"
+          hash="$(nix store prefetch-file --json "$url" | jq -r .hash)"
+          if [[ -z "$hash" || "$hash" == "null" ]]; then
+            echo "Failed to compute SRI hash for $url" >&2
+            exit 1
+          fi
+
+          python3 - "$version" "$hash" <<'PY'
+          import pathlib, re, sys
+
+          version, sri_hash = sys.argv[1], sys.argv[2]
+          path = pathlib.Path("pkgs/alma.nix")
+          text = path.read_text()
+
+          text_new, n_ver = re.subn(
+              r'^([ \t]*version = )"[^"]+";',
+              rf'\1"{version}";',
+              text,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          text_new, n_hash = re.subn(
+              r'^([ \t]*hash = )"[^"]+";',
+              rf'\1"{sri_hash}";',
+              text_new,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if n_ver != 1 or n_hash != 1:
+              raise SystemExit(f"Unexpected replacements: version={n_ver}, hash={n_hash}")
+          path.write_text(text_new)
+          PY
+
+          git diff pkgs/alma.nix
+
+      - name: Build and verify
+        if: steps.release.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          nix build .#alma -L
+          nix flake check -L
+
+      - name: Commit and push
+        if: steps.release.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          version="${{ steps.release.outputs.latest }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pkgs/alma.nix
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -m "chore(alma): bump to ${version}"
+          git pull --rebase origin main
+          git push origin main

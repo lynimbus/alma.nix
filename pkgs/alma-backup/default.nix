@@ -24,7 +24,7 @@ writeShellApplication {
   ++ (if stdenv.hostPlatform.isLinux then [ util-linux ] else [ flock ]);
   text = builtins.readFile ./alma-backup.sh;
   meta = {
-    description = "Back up Alma memories, skills, config, and SQLite database";
+    description = "Back up Alma skills, config, and SQLite database";
     mainProgram = "alma-backup";
     platforms = lib.platforms.unix;
   };

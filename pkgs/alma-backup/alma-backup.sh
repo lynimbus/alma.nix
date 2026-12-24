@@ -44,14 +44,12 @@ mkdir -p "$DEST"
 # Explicit whitelist keeps logs, caches, cookies, WAL/SHM, and future temp dirs out.
 CORE_FILES=(
   USER.md
-  MEMORY.md
   SOUL.md
   HEARTBEAT.md
   mcp.json
 )
 
 CORE_DIRS=(
-  memory
   skills
   people
   plugins
@@ -74,7 +72,7 @@ done
 for d in "${CORE_DIRS[@]}"; do
   if [[ -d "$ALMA_DIR/$d" ]]; then
     mkdir -p "$DEST/$d"
-    # Exclude nested .git metadata (e.g. Git-tracked MemFS under memory/) so backup git add never creates broken gitlinks.
+    # Exclude nested .git metadata so backup git add never creates broken gitlinks.
     rsync -a --delete --exclude='.git' "$ALMA_DIR/$d/" "$DEST/$d/"
   else
     rm -rf "${DEST:?}/${d:?}"

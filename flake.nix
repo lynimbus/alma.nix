@@ -73,6 +73,10 @@
                 { lib, ... }:
                 {
                   options = {
+                    assertions = lib.mkOption {
+                      type = lib.types.listOf lib.types.attrs;
+                      default = [ ];
+                    };
                     home.packages = lib.mkOption {
                       type = lib.types.listOf lib.types.package;
                       default = [ ];
@@ -97,7 +101,10 @@
               {
                 programs.alma = {
                   enable = lib.mkForce (system == "x86_64-linux");
-                  backup.enable = true;
+                  backup = {
+                    enable = true;
+                    repo = "git@github.com:example/backup.git";
+                  };
                 };
               }
             ];

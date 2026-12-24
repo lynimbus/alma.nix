@@ -29,6 +29,7 @@ Standalone Nix flake for packaging **Alma** and daily backups (`alma-backup`).
       enable = true;
       backup = {
         enable = true;
+        repo = "git@github.com:your-user/backup.git";
         calendar = "*-*-* 04:30:00";
       };
     };

@@ -41,8 +41,8 @@ in
 
       repo = lib.mkOption {
         type = lib.types.str;
-        default = "git@github.com:lynimbus/backup.git";
-        description = "Git repository URL used by alma-backup.";
+        default = "";
+        description = "Git repository URL used by alma-backup (e.g. git@github.com:user/backup.git).";
       };
 
       branch = lib.mkOption {
@@ -97,6 +97,13 @@ in
     })
 
     (lib.mkIf cfg.backup.enable {
+      assertions = [
+        {
+          assertion = cfg.backup.repo != "";
+          message = "programs.alma.backup.repo must be set when programs.alma.backup.enable is true.";
+        }
+      ];
+
       home.packages = [ cfg.backup.package ];
 
       systemd.user.services.alma-backup = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {

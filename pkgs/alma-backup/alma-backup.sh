@@ -4,9 +4,14 @@ set -euo pipefail
 ALMA_DIR="${ALMA_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/alma}"
 STATE_DIR="${ALMA_BACKUP_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/alma-backup}"
 REPO_DIR="$STATE_DIR/repo"
-REPO_URL="${ALMA_BACKUP_REPO:-git@github.com:lynimbus/backup.git}"
+REPO_URL="${ALMA_BACKUP_REPO:-}"
 BRANCH="${ALMA_BACKUP_BRANCH:-main}"
 SUBDIR="alma"
+
+if [[ -z "$REPO_URL" ]]; then
+  echo "alma-backup: ALMA_BACKUP_REPO must be set" >&2
+  exit 1
+fi
 
 # Non-interactive SSH so systemd runs fail fast instead of hanging on prompts.
 export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=15"

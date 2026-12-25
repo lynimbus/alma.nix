@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+missing=()
+for tool in nixfmt deadnix shellcheck; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    missing+=("$tool")
+  fi
+done
+
+if ((${#missing[@]} > 0)); then
+  printf 'pre-commit: missing required tools: %s\n' "${missing[*]}" >&2
+  printf 'pre-commit: enter the dev shell with "nix develop" to get all required tools.\n' >&2
+  exit 1
+fi
+
+repo_root="$(git rev-parse --show-toplevel)"
+
+find "$repo_root" -name '*.nix' -not -path '*/.git/*' -print0 | xargs -0 nixfmt --check
+deadnix --fail "$repo_root"
+shellcheck "$repo_root/pkgs/alma-backup/alma-backup.sh" "$repo_root/.githooks/pre-commit"

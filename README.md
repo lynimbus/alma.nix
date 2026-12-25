@@ -43,7 +43,8 @@ Standalone Nix flake for packaging **Alma** and daily backups (`alma-backup`).
 
 `pkgs/alma.nix` pins the exact desktop `version` and SRI `hash` against the immutable GitHub Release archive URL (`https://github.com/yetone/alma-releases/releases/download/v<version>/alma-<version>-linux-x64.zip`). `flake.nix` only depends on `nixpkgs` (no floating `latest-linux.yml` input), so local evaluations and rebuilds never break when upstream overwrites its updater feed.
 
-- **Automated daily bump**: `.github/workflows/update.yml` runs daily (and via `workflow_dispatch`), queries `yetone/alma-releases` for the latest stable desktop tag matching `^v0\.4\.[0-9]+$` with a `linux-x64.zip` asset, updates `version` and `hash` in `pkgs/alma.nix`, verifies with `nix build .#alma` and `nix flake check`, and pushes a linear commit to `main`.
+- **Automated release PRs**: `.github/workflows/update.yml` checks `yetone/alma-releases` every 2 hours (and via `workflow_dispatch`) for strictly newer desktop tags matching `^v[0-9]+\.[0-9]+\.[0-9]+$` with a `linux-x64.zip` asset. When a newer release is found, an isolated read-only job updates `version` and `hash` in `pkgs/alma.nix`, verifies with `nix build .#alma -L`, `nix build .#alma-desktop -L`, and `nix flake check -L`, and a separate publish job opens or updates a pull request targeting `main`.
+- **Pull request & `main` CI**: `.github/workflows/ci.yml` runs `nix flake check -L` and builds `.#alma`, `.#alma-desktop`, and `.#alma-backup` on `ubuntu-latest` with Magic Nix Cache. On pushes to `main`, if `vars.CACHIX_CACHE_NAME` and `secrets.CACHIX_AUTH_TOKEN` are configured, verified package outputs are also pushed to Cachix. (Note: overriding `inputs.nixpkgs.follows = "nixpkgs"` in consumer flakes may reduce binary cache hit rates when your `nixpkgs` revision differs from this flake's `flake.lock`.)
 - **Manual local bump**: `pkgs/alma.nix` is `nix-update`-friendly (`passthru.bump` restricts tags to `^v(0\.4\.[0-9]+)$`):
 
 ```bash
@@ -53,6 +54,8 @@ nix-update --flake alma --version-regex='^v(0\.4\.[0-9]+)$' --build
 ## Local Verification
 
 ```bash
-nix build .#alma
-nix flake check
+nix flake check -L
+nix build .#alma -L
+nix build .#alma-desktop -L
+nix build .#alma-backup -L
 ```

@@ -3,10 +3,13 @@
   stdenv,
   writeShellApplication,
   coreutils,
+  findutils,
   flock,
   git,
   gnugrep,
+  jq,
   openssh,
+  procps,
   rsync,
   sqlite,
   util-linux,
@@ -15,16 +18,26 @@ writeShellApplication {
   name = "alma-backup";
   runtimeInputs = [
     coreutils
+    findutils
     git
     gnugrep
+    jq
     openssh
     rsync
     sqlite
   ]
-  ++ (if stdenv.hostPlatform.isLinux then [ util-linux ] else [ flock ]);
+  ++ (
+    if stdenv.hostPlatform.isLinux then
+      [
+        procps
+        util-linux
+      ]
+    else
+      [ flock ]
+  );
   text = builtins.readFile ./alma-backup.sh;
   meta = {
-    description = "Back up Alma skills, config, and SQLite database";
+    description = "Back up, verify, and restore Alma skills, config, and SQLite database";
     mainProgram = "alma-backup";
     platforms = lib.platforms.unix;
   };

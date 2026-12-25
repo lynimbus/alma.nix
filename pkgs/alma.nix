@@ -49,10 +49,10 @@ let
     ;
 
   # Single source of truth for upstream desktop release discovery and archive URLs.
-  # Upstream shares yetone/alma-releases across desktop (v0.4.x) and mobile
+  # Upstream shares yetone/alma-releases across desktop (vX.Y.Z) and mobile
   # (android-v6.x) releases.
   releaseRepo = "yetone/alma-releases";
-  releaseTagRegex = "^v(0\\.4\\.[0-9]+)$";
+  releaseTagRegex = "^v([0-9]+\\.[0-9]+\\.[0-9]+)$";
   releaseArchiveTemplate = "alma-{version}-{platform}.zip";
   releaseUrlTemplate = "https://github.com/${releaseRepo}/releases/download/v{version}/${releaseArchiveTemplate}";
 

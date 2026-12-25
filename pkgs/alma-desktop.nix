@@ -19,4 +19,7 @@ runCommandLocal "alma-desktop-${alma.version}"
         ln -s "${alma}/share/$dir" "$out/share/$dir"
       fi
     done
+    if [ -d "${alma}/Applications" ]; then
+      ln -s "${alma}/Applications" "$out/Applications"
+    fi
   ''

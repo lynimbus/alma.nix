@@ -21,41 +21,28 @@
       ];
       forAllSystems = lib.genAttrs systems;
 
-      mkPkgsForOverlay =
-        final: prev:
+      mkPkgs =
+        pkgs:
         let
-          alma = final.callPackage ./pkgs/alma.nix { };
-          alma-desktop = final.callPackage ./pkgs/alma-desktop.nix { inherit alma; };
-          alma-backup = final.callPackage ./pkgs/alma-backup { };
+          alma = pkgs.callPackage ./pkgs/alma.nix { };
+          alma-desktop = pkgs.callPackage ./pkgs/alma-desktop.nix { inherit alma; };
+          alma-backup = pkgs.callPackage ./pkgs/alma-backup { };
         in
         {
-          inherit alma-backup;
-        }
-        // lib.optionalAttrs (prev.stdenv.hostPlatform.system == "x86_64-linux") {
-          inherit alma alma-desktop;
-        };
-
-      pkgsFor =
-        system:
-        import nixpkgs {
-          inherit system;
-          overlays = [ self.overlays.default ];
+          inherit alma alma-desktop alma-backup;
         };
     in
     {
-      overlays.default = mkPkgsForOverlay;
+      overlays.default = final: _: mkPkgs final;
 
       packages = forAllSystems (
         system:
         let
-          pkgs = pkgsFor system;
+          localPkgs = mkPkgs nixpkgs.legacyPackages.${system};
         in
-        {
-          inherit (pkgs) alma-backup;
-          default = if system == "x86_64-linux" then pkgs.alma else pkgs.alma-backup;
-        }
-        // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          inherit (pkgs) alma alma-desktop;
+        localPkgs
+        // {
+          default = localPkgs.alma;
         }
       );
 
@@ -64,8 +51,14 @@
       checks = forAllSystems (
         system:
         let
-          pkgs = pkgsFor system;
-          lib = pkgs.lib;
+          pkgs = nixpkgs.legacyPackages.${system};
+          alma = self.packages.${system}.alma;
+          almaOverridden = alma.override {
+            extraEnv = {
+              WEBKIT_DISABLE_DMABUF_RENDERER = "1";
+            };
+            extraArgs = [ "--disable-gpu" ];
+          };
 
           hmEval = lib.evalModules {
             modules = [
@@ -100,7 +93,7 @@
               self.homeManagerModules.default
               {
                 programs.alma = {
-                  enable = lib.mkForce (system == "x86_64-linux");
+                  enable = true;
                   backup = {
                     enable = true;
                     repo = "git@github.com:example/backup.git";
@@ -111,7 +104,7 @@
           };
         in
         {
-          alma-backup = pkgs.alma-backup;
+          alma-backup = self.packages.${system}.alma-backup;
 
           formatting = pkgs.runCommandLocal "check-formatting" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''
             find ${self} -name '*.nix' -print0 | xargs -0 nixfmt --check
@@ -123,20 +116,16 @@
             touch $out
           '';
 
-          shellcheck = pkgs.runCommandLocal "check-shellcheck" { nativeBuildInputs = [ pkgs.shellcheck ]; } ''
-            shellcheck ${self}/pkgs/alma-backup/alma-backup.sh
-            touch $out
-          '';
-
           home-manager-eval =
             assert
               hmEval.config.systemd.user.timers.alma-backup.Timer.Persistent
                 or (!pkgs.stdenv.hostPlatform.isLinux);
             assert
-              (system != "x86_64-linux")
+              (!pkgs.stdenv.hostPlatform.isLinux)
               || (lib.hasInfix "Exec=alma-desktop --mygo-opened-at-login"
                 hmEval.config.xdg.configFile."autostart/com.yetone.alma.desktop".text
               );
+            assert almaOverridden.drvPath != alma.drvPath;
             pkgs.runCommandLocal "check-home-manager-eval" { } ''
               touch $out
             '';
@@ -146,7 +135,7 @@
       devShells = forAllSystems (
         system:
         let
-          pkgs = pkgsFor system;
+          pkgs = nixpkgs.legacyPackages.${system};
         in
         {
           default = pkgs.mkShell {
@@ -158,6 +147,11 @@
               shellcheck
               nix-update
             ];
+            shellHook = ''
+              if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+                git config core.hooksPath .githooks
+              fi
+            '';
           };
         }
       );

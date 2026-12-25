@@ -42,8 +42,20 @@ DB_SNAPSHOT_RAN=0
 PENDING_DB_SIG=""
 
 # ---------------------------------------------------------------------------
-# Helpers: Logging, URL Redaction, Cleanup, Rollback
+# Helpers: Path Expansion, Logging, URL Redaction, Cleanup, Rollback
 # ---------------------------------------------------------------------------
+expand_home() {
+  local p="$1"
+  local tilde="~"
+  if [[ "$p" == "$tilde" ]]; then
+    printf '%s\n' "$HOME"
+  elif [[ "$p" == "$tilde/"* ]]; then
+    printf '%s\n' "$HOME/${p#"$tilde/"}"
+  else
+    printf '%s\n' "$p"
+  fi
+}
+
 redact_url() {
   local url="$1"
   if [[ "$url" =~ ^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@]+@(.*)$ ]]; then
@@ -66,8 +78,10 @@ redact_stream_urls() {
 
 # Run a git command that may print REPO_URL to stderr, redacting any embedded
 # credentials in stderr while preserving stdout and exit status.
+LAST_GIT_STDERR=""
 run_git_remote() {
   local err_file rc=0
+  LAST_GIT_STDERR=""
   err_file="$(mktemp "${STATE_DIR:-/tmp}/git-err.XXXXXX")"
   TMP_FILES+=("$err_file")
   if git "$@" 2>"$err_file"; then
@@ -76,10 +90,17 @@ run_git_remote() {
     rc=$?
   fi
   if [[ -s "$err_file" ]]; then
-    redact_stream_urls <"$err_file" >&2
+    LAST_GIT_STDERR="$(redact_stream_urls <"$err_file")"
+    printf '%s\n' "$LAST_GIT_STDERR" >&2
   fi
   rm -f -- "$err_file"
   return "$rc"
+}
+
+is_auth_or_network_error() {
+  local msg="$1"
+  printf '%s\n' "$msg" | grep -Eiq \
+    'permission denied|publickey|authentication failed|host key verification failed|could not resolve host|connection timed out|connection refused|network is unreachable|no route to host|could not read from remote repository|unable to access|repository not found|access denied|ssl certificate|connection reset by peer'
 }
 
 rollback_restore() {
@@ -455,7 +476,11 @@ remote_branch_exists() {
 }
 
 init_local_repo_for_bootstrap() {
-  if [[ ! -d "$REPO_DIR/.git" ]]; then
+  local current_url=""
+  if [[ -d "$REPO_DIR/.git" ]]; then
+    current_url="$(git -C "$REPO_DIR" remote get-url origin 2>/dev/null || true)"
+  fi
+  if [[ ! -d "$REPO_DIR/.git" || "$current_url" != "$REPO_URL" ]]; then
     rm -rf -- "$REPO_DIR"
     mkdir -p -- "$REPO_DIR"
     git -C "$REPO_DIR" init -b "$BRANCH" >/dev/null
@@ -469,13 +494,16 @@ init_local_repo_for_bootstrap() {
     ensure_sparse_checkout
     git -C "$REPO_DIR" symbolic-ref HEAD "refs/heads/$BRANCH"
     git -C "$REPO_DIR" rm -rf --cached --ignore-unmatch -- . >/dev/null 2>&1 || true
-    git -C "$REPO_DIR" clean -fd >/dev/null
+    git -C "$REPO_DIR" clean -fd -- "$SUBDIR" >/dev/null
   fi
 }
 
 sync_existing_or_clone_branch() {
-  local current_branch
-  if [[ ! -d "$REPO_DIR/.git" ]]; then
+  local current_branch current_url=""
+  if [[ -d "$REPO_DIR/.git" ]]; then
+    current_url="$(git -C "$REPO_DIR" remote get-url origin 2>/dev/null || true)"
+  fi
+  if [[ ! -d "$REPO_DIR/.git" || "$current_url" != "$REPO_URL" ]]; then
     rm -rf -- "$REPO_DIR"
     run_git_remote -c core.symlinks=false clone \
       --depth=1 --filter=blob:none --sparse \
@@ -495,7 +523,7 @@ sync_existing_or_clone_branch() {
     else
       git -C "$REPO_DIR" checkout -f -B "$BRANCH" "origin/$BRANCH"
     fi
-    git -C "$REPO_DIR" clean -fd
+    git -C "$REPO_DIR" clean -fd -- "$SUBDIR"
   fi
 }
 
@@ -524,7 +552,7 @@ checkout_target_ref() {
     fi
     git -C "$REPO_DIR" config core.symlinks false
     git -C "$REPO_DIR" checkout -f --detach "$resolved_ref"
-    git -C "$REPO_DIR" clean -fd
+    git -C "$REPO_DIR" clean -fd -- "$SUBDIR"
   fi
 }
 
@@ -797,7 +825,7 @@ cmd_backup() {
       git -C "$REPO_DIR" diff --cached --name-status -- "$SUBDIR"
     fi
     git -C "$REPO_DIR" reset --hard "origin/$BRANCH" >/dev/null
-    git -C "$REPO_DIR" clean -fd >/dev/null
+    git -C "$REPO_DIR" clean -fd -- "$SUBDIR" >/dev/null
     return 0
   fi
 
@@ -825,19 +853,32 @@ cmd_backup() {
 
   git_commit_snapshot
 
+  local backoff_base="${ALMA_BACKUP_RETRY_BACKOFF:-2}"
+  if [[ ! "$backoff_base" =~ ^[0-9]+$ ]]; then
+    backoff_base=2
+  fi
+
   for attempt in 1 2 3; do
     if run_git_remote -C "$REPO_DIR" push -- origin "refs/heads/$BRANCH:refs/heads/$BRANCH"; then
       persist_db_stamp_if_needed
       printf 'alma-backup: pushed to %s (%s)\n' "$SAFE_REPO_URL" "$BRANCH"
       return 0
     fi
+    if is_auth_or_network_error "$LAST_GIT_STDERR"; then
+      printf 'alma-backup: push failed due to authentication or network error for %s (%s)\n' "$SAFE_REPO_URL" "$BRANCH" >&2
+      exit 1
+    fi
     if (( attempt < 3 )); then
-      printf 'alma-backup: push rejected (attempt %s), refreshing snapshot onto origin/%s\n' "$attempt" "$BRANCH" >&2
+      local sleep_sec=$((backoff_base * attempt))
+      printf 'alma-backup: non-fast-forward push rejected (attempt %s), refreshing snapshot onto origin/%s\n' "$attempt" "$BRANCH" >&2
+      if (( sleep_sec > 0 )); then
+        sleep "$sleep_sec"
+      fi
       abort_interrupted_git_state
       git -C "$REPO_DIR" config core.symlinks false
       run_git_remote -C "$REPO_DIR" fetch --depth=1 -- origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
       git -C "$REPO_DIR" reset --hard "origin/$BRANCH"
-      git -C "$REPO_DIR" clean -fd
+      git -C "$REPO_DIR" clean -fd -- "$SUBDIR"
       stage_snapshot
       git -C "$REPO_DIR" add -A -- "$SUBDIR"
       if git -C "$REPO_DIR" diff --cached --quiet; then
@@ -1209,13 +1250,13 @@ CFG_STATE_DIR=""
 CFG_MCP_MODE=""
 
 if [[ -n "$CLI_CONFIG" ]]; then
-  CONFIG_FILE="$CLI_CONFIG"
+  CONFIG_FILE="$(expand_home "$CLI_CONFIG")"
   if [[ ! -f "$CONFIG_FILE" ]]; then
     printf 'alma-backup: config file not found: %s\n' "$CONFIG_FILE" >&2
     exit 1
   fi
 else
-  CONFIG_FILE="${ALMA_BACKUP_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/alma-backup/config.env}"
+  CONFIG_FILE="$(expand_home "${ALMA_BACKUP_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/alma-backup/config.env}")"
 fi
 
 load_config_file "$CONFIG_FILE"
@@ -1223,8 +1264,8 @@ load_config_file "$CONFIG_FILE"
 # Resolve precedence: explicit env var > config file > built-in default
 REPO_URL="${ENV_REPO_URL:-${CFG_REPO_URL:-}}"
 BRANCH="${ENV_BRANCH:-${CFG_BRANCH:-main}}"
-ALMA_DIR="${ENV_ALMA_DIR:-${CFG_ALMA_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/alma}}"
-STATE_DIR="${ENV_STATE_DIR:-${CFG_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/alma-backup}}"
+ALMA_DIR="$(expand_home "${ENV_ALMA_DIR:-${CFG_ALMA_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/alma}}")"
+STATE_DIR="$(expand_home "${ENV_STATE_DIR:-${CFG_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/alma-backup}}")"
 MCP_MODE="${ENV_MCP_MODE:-${CFG_MCP_MODE:-redacted}}"
 
 REPO_DIR="$STATE_DIR/repo"
@@ -1257,7 +1298,7 @@ fi
 validate_inputs
 
 # Non-interactive SSH so systemd runs fail fast instead of hanging on prompts.
-export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=15"
+export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=15}"
 
 case "$COMMAND" in
   backup)

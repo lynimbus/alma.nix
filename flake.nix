@@ -365,6 +365,7 @@
             packages = with pkgs; [
               git
               sqlite
+              zstd
               nixfmt
               deadnix
               shellcheck

@@ -8,6 +8,13 @@ PASS_COUNT=0
 FAIL_COUNT=0
 
 TMP_ROOT="$(mktemp -d)"
+NO_PGREP_BIN="$TMP_ROOT/no_pgrep_bin"
+mkdir -p "$NO_PGREP_BIN"
+cat >"$NO_PGREP_BIN/pgrep" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "$NO_PGREP_BIN/pgrep"
 cleanup() {
   chmod -R u+rwX "$TMP_ROOT" 2>/dev/null || true
   rm -rf "$TMP_ROOT"
@@ -485,7 +492,7 @@ test_verify_and_restore() {
   echo "corrupted local" >"$t/alma/USER.md"
   echo "stale wal" >"$t/alma/chat_threads.db-wal"
   echo "stale shm" >"$t/alma/chat_threads.db-shm"
-  ALMA_DIR="$t/alma" ALMA_BACKUP_STATE="$t/state" ALMA_BACKUP_REPO="$t/remote.git" \
+  PATH="$NO_PGREP_BIN:$PATH" ALMA_DIR="$t/alma" ALMA_BACKUP_STATE="$t/state" ALMA_BACKUP_REPO="$t/remote.git" \
     ALMA_BACKUP_BRANCH="main" bash "$ALMA_BACKUP" restore >/dev/null
 
   assert_eq "user_v2_updated" "$(cat "$t/alma/USER.md")" "restore restored USER.md"
@@ -499,16 +506,14 @@ test_verify_and_restore() {
   assert_eq "ok" "$(sqlite3 "$t/alma/chat_threads.db" "PRAGMA quick_check;")" "restored DB passes PRAGMA quick_check"
 
   # Point-in-time restore --ref <commit_v1>
-  ALMA_DIR="$t/alma" ALMA_BACKUP_STATE="$t/state" ALMA_BACKUP_REPO="$t/remote.git" \
+  PATH="$NO_PGREP_BIN:$PATH" ALMA_DIR="$t/alma" ALMA_BACKUP_STATE="$t/state" ALMA_BACKUP_REPO="$t/remote.git" \
     ALMA_BACKUP_BRANCH="main" bash "$ALMA_BACKUP" restore --ref "$commit_v1" >/dev/null
   assert_eq "user_v1" "$(cat "$t/alma/USER.md")" "restore --ref restored v1 USER.md"
 
   # Running-process guard: spawn a dummy process named 'alma'
-  cp "$(command -v sleep)" "$t/alma_bin"
-  # Copy to exact name 'alma' in a subdir
   mkdir -p "$t/bin"
-  cp "$(command -v sleep)" "$t/bin/alma"
-  "$t/bin/alma" 30 &
+  cp "$(command -v bash)" "$t/bin/alma"
+  "$t/bin/alma" -c 'sleep 30' &
   local alma_pid=$!
   local rc=0
   out="$(ALMA_DIR="$t/alma" ALMA_BACKUP_STATE="$t/state" ALMA_BACKUP_REPO="$t/remote.git" \
@@ -527,21 +532,37 @@ test_verify_and_restore() {
   git clone --branch main "$t/remote.git" "$t/corrupt_clone" >/dev/null 2>&1
   git -C "$t/corrupt_clone" config user.name test
   git -C "$t/corrupt_clone" config user.email test@example.com
-  printf 'NOT_A_VALID_SQLITE_DB' >"$t/corrupt_clone/alma/chat_threads.db"
-  git -C "$t/corrupt_clone" add alma/chat_threads.db
-  git -C "$t/corrupt_clone" commit -m "corrupt db" >/dev/null 2>&1
+  printf 'NOT_A_VALID_ZSTD_ARCHIVE' >"$t/corrupt_clone/alma/chat_threads.db.zst"
+  git -C "$t/corrupt_clone" add alma/chat_threads.db.zst
+  git -C "$t/corrupt_clone" commit -m "corrupt zst" >/dev/null 2>&1
   git -C "$t/corrupt_clone" push origin main >/dev/null 2>&1
 
   rc=0
   ALMA_DIR="$t/alma" ALMA_BACKUP_STATE="$t/state" ALMA_BACKUP_REPO="$t/remote.git" \
     ALMA_BACKUP_BRANCH="main" bash "$ALMA_BACKUP" verify >/dev/null 2>&1 || rc=$?
-  if (( rc != 0 )); then pass "verify fails on corrupted chat_threads.db"; else fail "verify passed on corrupted DB!"; fi
+  if (( rc != 0 )); then pass "verify fails on corrupted chat_threads.db.zst (invalid zstd)"; else fail "verify passed on corrupted zstd!"; fi
+
+  rc=0
+  PATH="$NO_PGREP_BIN:$PATH" ALMA_DIR="$t/alma" ALMA_BACKUP_STATE="$t/state" ALMA_BACKUP_REPO="$t/remote.git" \
+    ALMA_BACKUP_BRANCH="main" bash "$ALMA_BACKUP" restore >/dev/null 2>&1 || rc=$?
+  if (( rc != 0 )); then pass "restore rejects corrupted chat_threads.db.zst before modifying ALMA_DIR"; else fail "restore accepted corrupted zstd!"; fi
+  assert_eq "user_v1" "$(cat "$t/alma/USER.md")" "failed restore left ALMA_DIR unchanged"
+
+  # Valid zstd wrapping corrupted SQLite bytes
+  printf 'NOT_A_VALID_SQLITE_DB' | zstd -q -f -o "$t/corrupt_clone/alma/chat_threads.db.zst"
+  git -C "$t/corrupt_clone" add alma/chat_threads.db.zst
+  git -C "$t/corrupt_clone" commit -m "corrupt sqlite inside zst" >/dev/null 2>&1
+  git -C "$t/corrupt_clone" push origin main >/dev/null 2>&1
 
   rc=0
   ALMA_DIR="$t/alma" ALMA_BACKUP_STATE="$t/state" ALMA_BACKUP_REPO="$t/remote.git" \
+    ALMA_BACKUP_BRANCH="main" bash "$ALMA_BACKUP" verify >/dev/null 2>&1 || rc=$?
+  if (( rc != 0 )); then pass "verify fails on corrupted SQLite inside chat_threads.db.zst"; else fail "verify passed on corrupted SQLite inside zstd!"; fi
+
+  rc=0
+  PATH="$NO_PGREP_BIN:$PATH" ALMA_DIR="$t/alma" ALMA_BACKUP_STATE="$t/state" ALMA_BACKUP_REPO="$t/remote.git" \
     ALMA_BACKUP_BRANCH="main" bash "$ALMA_BACKUP" restore >/dev/null 2>&1 || rc=$?
-  if (( rc != 0 )); then pass "restore rejects corrupted chat_threads.db before modifying ALMA_DIR"; else fail "restore accepted corrupted DB!"; fi
-  assert_eq "user_v1" "$(cat "$t/alma/USER.md")" "failed restore left ALMA_DIR unchanged"
+  if (( rc != 0 )); then pass "restore rejects corrupted SQLite inside chat_threads.db.zst"; else fail "restore accepted corrupted SQLite inside zstd!"; fi
 
   # Automatic rollback on mid-restore failure: let rsync overwrite USER.md,
   # then fail when copying chat_threads.db into place so rollback must restore USER.md.
@@ -559,7 +580,7 @@ exec "$(command -v cp)" "\$@"
 EOF
   chmod +x "$t/fail_bin/cp"
   rc=0
-  PATH="$t/fail_bin:$PATH" ALMA_DIR="$t/alma" ALMA_BACKUP_STATE="$t/state" ALMA_BACKUP_REPO="$t/remote.git" \
+  PATH="$t/fail_bin:$NO_PGREP_BIN:$PATH" ALMA_DIR="$t/alma" ALMA_BACKUP_STATE="$t/state" ALMA_BACKUP_REPO="$t/remote.git" \
     ALMA_BACKUP_BRANCH="main" bash "$ALMA_BACKUP" restore --ref "$commit_v1" >/dev/null 2>&1 || rc=$?
   if (( rc != 0 )); then
     pass "mid-restore failure exits non-zero"
@@ -596,12 +617,12 @@ test_performance_and_stamp() {
     fail "batched rsync included nested .git!"
   fi
 
-  # Run 2 (no-op): inode of $DEST/chat_threads.db must be preserved (snapshot skipped!)
+  # Run 2 (no-op): inode of $DEST/chat_threads.db.zst must be preserved (snapshot skipped!)
   local inode_before inode_after
-  inode_before="$(stat -c '%i' "$t/state/repo/alma/chat_threads.db")"
+  inode_before="$(stat -c '%i' "$t/state/repo/alma/chat_threads.db.zst")"
   ALMA_DIR="$t/alma" ALMA_BACKUP_STATE="$t/state" ALMA_BACKUP_REPO="$t/remote.git" \
     ALMA_BACKUP_BRANCH="main" bash "$ALMA_BACKUP" >/dev/null
-  inode_after="$(stat -c '%i' "$t/state/repo/alma/chat_threads.db")"
+  inode_after="$(stat -c '%i' "$t/state/repo/alma/chat_threads.db.zst")"
   assert_eq "$inode_before" "$inode_after" "unchanged SQLite DB skipped snapshot (inode preserved)"
 
   # Run 3: write to chat_threads.db (updates WAL) -> stamp invalidated, inode changes
@@ -609,7 +630,7 @@ test_performance_and_stamp() {
   ALMA_DIR="$t/alma" ALMA_BACKUP_STATE="$t/state" ALMA_BACKUP_REPO="$t/remote.git" \
     ALMA_BACKUP_BRANCH="main" bash "$ALMA_BACKUP" >/dev/null
   local inode_after_write
-  inode_after_write="$(stat -c '%i' "$t/state/repo/alma/chat_threads.db")"
+  inode_after_write="$(stat -c '%i' "$t/state/repo/alma/chat_threads.db.zst")"
   if [[ "$inode_after_write" != "$inode_after" ]]; then
     pass "WAL write invalidated SQLite stamp and triggered fresh snapshot"
   else
@@ -632,6 +653,63 @@ test_performance_and_stamp() {
   fi
 }
 
+# ---------------------------------------------------------------------------
+# Test 11: VACUUM + zstd compression & legacy uncompressed DB migration
+# ---------------------------------------------------------------------------
+test_vacuum_zstd_and_migration() {
+  local t="$TMP_ROOT/t_zstd"
+  mkdir -p "$t/alma" "$t/seed" "$t/remote.git"
+  git init --bare "$t/remote.git" >/dev/null 2>&1
+
+  # Seed remote with a legacy uncompressed alma/chat_threads.db commit
+  git init -b main "$t/seed" >/dev/null 2>&1
+  git -C "$t/seed" config user.name seed
+  git -C "$t/seed" config user.email seed@example.com
+  mkdir -p "$t/seed/alma"
+  create_sample_db "$t/seed/alma/chat_threads.db" "legacy_row"
+  echo "legacy user" >"$t/seed/alma/USER.md"
+  git -C "$t/seed" add alma
+  git -C "$t/seed" commit -m "legacy uncompressed db" >/dev/null 2>&1
+  git -C "$t/seed" remote add origin "$t/remote.git"
+  git -C "$t/seed" push origin main >/dev/null 2>&1
+  local legacy_commit
+  legacy_commit="$(git --git-dir="$t/remote.git" rev-parse main)"
+
+  # Verify & restore still work on legacy uncompressed commit
+  local out
+  out="$(ALMA_DIR="$t/alma" ALMA_BACKUP_STATE="$t/state" ALMA_BACKUP_REPO="$t/remote.git" \
+    ALMA_BACKUP_BRANCH="main" bash "$ALMA_BACKUP" verify --ref "$legacy_commit" 2>&1)"
+  assert_contains "$out" "verify ok" "verify passes on legacy uncompressed chat_threads.db commit"
+
+  PATH="$NO_PGREP_BIN:$PATH" ALMA_DIR="$t/alma" ALMA_BACKUP_STATE="$t/state" ALMA_BACKUP_REPO="$t/remote.git" \
+    ALMA_BACKUP_BRANCH="main" bash "$ALMA_BACKUP" restore --ref "$legacy_commit" >/dev/null
+  assert_eq "legacy_row" "$(sqlite3 "$t/alma/chat_threads.db" "SELECT body FROM threads LIMIT 1;")" "restore --ref works on legacy uncompressed chat_threads.db"
+
+  # Create bloated DB with deleted rows so VACUUM reclaims freelist pages
+  sqlite3 "$t/alma/chat_threads.db" \
+    "INSERT INTO threads(body) SELECT printf('%01000d', value) FROM generate_series(1, 200); DELETE FROM threads WHERE id > 1;" >/dev/null
+
+  # Run backup: should migrate to chat_threads.db.zst and remove legacy chat_threads.db
+  ALMA_DIR="$t/alma" ALMA_BACKUP_STATE="$t/state" ALMA_BACKUP_REPO="$t/remote.git" \
+    ALMA_BACKUP_BRANCH="main" bash "$ALMA_BACKUP" >/dev/null
+
+  if git --git-dir="$t/remote.git" show main:alma/chat_threads.db.zst >/dev/null 2>&1; then
+    pass "backup stored compressed alma/chat_threads.db.zst"
+  else
+    fail "backup did not store alma/chat_threads.db.zst!"
+  fi
+  if ! git --git-dir="$t/remote.git" show main:alma/chat_threads.db >/dev/null 2>&1; then
+    pass "backup removed legacy uncompressed alma/chat_threads.db"
+  else
+    fail "backup left legacy uncompressed alma/chat_threads.db in repo!"
+  fi
+
+  # Decompress from repo and verify VACUUM reclaimed freelist pages (freelist_count == 0)
+  zstd -q -d -f -o "$t/decompressed.db" -- "$t/state/repo/alma/chat_threads.db.zst"
+  assert_eq "0" "$(sqlite3 "$t/decompressed.db" "PRAGMA freelist_count;")" "VACUUM reclaimed freelist pages in backed-up DB"
+  assert_eq "legacy_row" "$(sqlite3 "$t/decompressed.db" "SELECT body FROM threads LIMIT 1;")" "decompressed DB retains expected rows"
+}
+
 test_cli_flags
 test_xdg_config
 test_input_validation
@@ -642,6 +720,7 @@ test_mcp_redaction
 test_self_healing_sync
 test_verify_and_restore
 test_performance_and_stamp
+test_vacuum_zstd_and_migration
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if (( FAIL_COUNT > 0 )); then

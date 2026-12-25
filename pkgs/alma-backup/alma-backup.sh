@@ -395,7 +395,7 @@ persist_db_stamp_if_needed() {
   if [[ -z "$PENDING_DB_SIG" ]]; then
     return 0
   fi
-  head_blob="$(git -C "$REPO_DIR" rev-parse --verify -q "HEAD:$SUBDIR/chat_threads.db" 2>/dev/null || true)"
+  head_blob="$(git -C "$REPO_DIR" rev-parse --verify -q "HEAD:$SUBDIR/chat_threads.db.zst" 2>/dev/null || true)"
   if [[ -n "$head_blob" && "$PENDING_DB_SIG" != *unknown* ]]; then
     write_db_stamp "${PENDING_DB_SIG}|${head_blob}"
   fi
@@ -632,11 +632,17 @@ sync_mcp_json() {
 sync_sqlite_db() {
   local src="$ALMA_DIR/chat_threads.db"
   local wal="$ALMA_DIR/chat_threads.db-wal"
-  local dst="$DEST/chat_threads.db"
-  local db_sig wal_sig head_blob current_stamp cached_stamp tmp_db
+  local dst="$DEST/chat_threads.db.zst"
+  local legacy_dst="$DEST/chat_threads.db"
+  local db_sig wal_sig head_blob current_stamp cached_stamp tmp_db tmp_zst
 
   DB_SNAPSHOT_RAN=0
   PENDING_DB_SIG=""
+
+  # Always remove legacy uncompressed chat_threads.db from the backup repo.
+  if [[ -e "$legacy_dst" || -L "$legacy_dst" ]]; then
+    rm -f -- "$legacy_dst"
+  fi
 
   if [[ -L "$dst" ]]; then
     rm -f -- "$dst"
@@ -660,7 +666,7 @@ sync_sqlite_db() {
 
   db_sig="$(file_signature "$src")"
   wal_sig="$(file_signature "$wal")"
-  head_blob="$(git -C "$REPO_DIR" rev-parse --verify -q "HEAD:$SUBDIR/chat_threads.db" 2>/dev/null || true)"
+  head_blob="$(git -C "$REPO_DIR" rev-parse --verify -q "HEAD:$SUBDIR/chat_threads.db.zst" 2>/dev/null || true)"
   current_stamp="${db_sig}|${wal_sig}|${head_blob}"
 
   if [[ -f "$dst" && ! -L "$dst" && -n "$head_blob" && "$db_sig" != "unknown" && "$wal_sig" != "unknown" && -f "$DB_STAMP" ]]; then
@@ -673,11 +679,15 @@ sync_sqlite_db() {
   fi
 
   tmp_db="$(mktemp "$STATE_DIR/chat_threads.db.XXXXXX")"
-  TMP_FILES+=("$tmp_db")
+  tmp_zst="$(mktemp "$STATE_DIR/chat_threads.db.zst.XXXXXX")"
+  TMP_FILES+=("$tmp_db" "$tmp_zst")
   sqlite3 "$src" ".timeout 10000" ".backup '$tmp_db'"
+  sqlite3 "$tmp_db" "VACUUM;"
   sqlite3 "$tmp_db" "PRAGMA quick_check;" | grep -qx "ok"
-  chmod 600 -- "$tmp_db"
-  mv -f -- "$tmp_db" "$dst"
+  zstd -q -f -o "$tmp_zst" -- "$tmp_db"
+  rm -f -- "$tmp_db"
+  chmod 600 -- "$tmp_zst"
+  mv -f -- "$tmp_zst" "$dst"
 
   DB_SNAPSHOT_RAN=1
   PENDING_DB_SIG="${db_sig}|${wal_sig}"
@@ -691,7 +701,7 @@ stage_snapshot() {
     --no-links
     --chmod=go-rwx
     --exclude=.git
-    "--filter=P /chat_threads.db"
+    "--filter=P /chat_threads.db.zst"
     "--filter=P /mcp.json"
   )
 
@@ -772,7 +782,7 @@ cmd_backup() {
         fi
       done
       if [[ -f "$ALMA_DIR/chat_threads.db" && ! -L "$ALMA_DIR/chat_threads.db" ]]; then
-        printf '  A  %s/chat_threads.db\n' "$SUBDIR"
+        printf '  A  %s/chat_threads.db.zst\n' "$SUBDIR"
       fi
       return 0
     fi
@@ -882,11 +892,30 @@ cmd_verify() {
     fi
   done
 
+  if [[ -L "$DEST/chat_threads.db.zst" ]]; then
+    printf 'alma-backup: verify failed: unexpected symlink %s\n' "$DEST/chat_threads.db.zst" >&2
+    exit 1
+  fi
   if [[ -L "$DEST/chat_threads.db" ]]; then
     printf 'alma-backup: verify failed: unexpected symlink %s\n' "$DEST/chat_threads.db" >&2
     exit 1
   fi
-  if [[ -f "$DEST/chat_threads.db" ]]; then
+  if [[ -f "$DEST/chat_threads.db.zst" ]]; then
+    local tmp_db
+    assert_contained "$DEST_REAL" "$DEST/chat_threads.db.zst"
+    tmp_db="$(mktemp "$STATE_DIR/chat_threads.verify.XXXXXX")"
+    TMP_FILES+=("$tmp_db")
+    if ! zstd -q -d -f -o "$tmp_db" -- "$DEST/chat_threads.db.zst"; then
+      printf 'alma-backup: verify failed: could not decompress chat_threads.db.zst\n' >&2
+      exit 1
+    fi
+    if ! sqlite3 "$tmp_db" "PRAGMA quick_check;" | grep -qx "ok"; then
+      printf 'alma-backup: verify failed: chat_threads.db.zst failed PRAGMA quick_check\n' >&2
+      exit 1
+    fi
+    rm -f -- "$tmp_db"
+    count=$((count + 1))
+  elif [[ -f "$DEST/chat_threads.db" ]]; then
     assert_contained "$DEST_REAL" "$DEST/chat_threads.db"
     if ! sqlite3 "$DEST/chat_threads.db" "PRAGMA quick_check;" | grep -qx "ok"; then
       printf 'alma-backup: verify failed: chat_threads.db failed PRAGMA quick_check\n' >&2
@@ -935,7 +964,7 @@ create_pre_restore_snapshot() {
 }
 
 cmd_restore() {
-  local f d tmp_db commit_sha
+  local f d tmp_db verified_db="" commit_sha
   local -a rsync_args
 
   init_state_and_lock
@@ -960,16 +989,33 @@ cmd_restore() {
   DEST_REAL="$(realpath -e -- "$DEST")"
 
   # Validate backup SQLite DB integrity BEFORE touching ALMA_DIR.
+  if [[ -L "$DEST/chat_threads.db.zst" ]]; then
+    printf 'alma-backup: refusing symlink chat_threads.db.zst in backup\n' >&2
+    exit 1
+  fi
   if [[ -L "$DEST/chat_threads.db" ]]; then
     printf 'alma-backup: refusing symlink chat_threads.db in backup\n' >&2
     exit 1
   fi
-  if [[ -f "$DEST/chat_threads.db" ]]; then
+  if [[ -f "$DEST/chat_threads.db.zst" ]]; then
+    assert_contained "$DEST_REAL" "$DEST/chat_threads.db.zst"
+    verified_db="$(mktemp "$STATE_DIR/chat_threads.restore-check.XXXXXX")"
+    TMP_FILES+=("$verified_db")
+    if ! zstd -q -d -f -o "$verified_db" -- "$DEST/chat_threads.db.zst"; then
+      printf 'alma-backup: aborting restore: could not decompress backup chat_threads.db.zst\n' >&2
+      exit 1
+    fi
+    if ! sqlite3 "$verified_db" "PRAGMA quick_check;" | grep -qx "ok"; then
+      printf 'alma-backup: aborting restore: backup chat_threads.db.zst failed PRAGMA quick_check\n' >&2
+      exit 1
+    fi
+  elif [[ -f "$DEST/chat_threads.db" ]]; then
     assert_contained "$DEST_REAL" "$DEST/chat_threads.db"
     if ! sqlite3 "$DEST/chat_threads.db" "PRAGMA quick_check;" | grep -qx "ok"; then
       printf 'alma-backup: aborting restore: backup chat_threads.db failed PRAGMA quick_check\n' >&2
       exit 1
     fi
+    verified_db="$DEST/chat_threads.db"
   fi
 
   commit_sha="$(git -C "$REPO_DIR" rev-parse --short HEAD)"
@@ -989,7 +1035,7 @@ cmd_restore() {
         printf '  restore dir:  %s/\n' "$d"
       fi
     done
-    if [[ -f "$DEST/chat_threads.db" ]]; then
+    if [[ -n "$verified_db" ]]; then
       printf '  restore db:   chat_threads.db (clearing stale -wal/-shm)\n'
     fi
     return 0
@@ -1007,6 +1053,7 @@ cmd_restore() {
 
   rsync_args=(
     -a
+    --checksum
     --delete
     --no-links
     --exclude=.git
@@ -1061,13 +1108,13 @@ cmd_restore() {
     fi
   fi
 
-  if [[ -f "$DEST/chat_threads.db" ]]; then
+  if [[ -n "$verified_db" ]]; then
     if [[ -L "$ALMA_DIR/chat_threads.db" ]]; then
       rm -f -- "$ALMA_DIR/chat_threads.db"
     fi
     tmp_db="$(mktemp "$ALMA_DIR/chat_threads.db.restore.XXXXXX")"
     TMP_FILES+=("$tmp_db")
-    cp -f -- "$DEST/chat_threads.db" "$tmp_db"
+    cp -f -- "$verified_db" "$tmp_db"
     sqlite3 "$tmp_db" "PRAGMA quick_check;" | grep -qx "ok"
     chmod 600 -- "$tmp_db"
     rm -f -- "$ALMA_DIR/chat_threads.db-wal" "$ALMA_DIR/chat_threads.db-shm"

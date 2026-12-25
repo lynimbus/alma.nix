@@ -13,6 +13,7 @@
   rsync,
   sqlite,
   util-linux,
+  zstd,
 }:
 writeShellApplication {
   name = "alma-backup";
@@ -25,6 +26,7 @@ writeShellApplication {
     openssh
     rsync
     sqlite
+    zstd
   ]
   ++ (
     if stdenv.hostPlatform.isLinux then

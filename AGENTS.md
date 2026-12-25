@@ -9,7 +9,7 @@ Repository guide for contributors and coding agents working on `alma.nix`.
 - **Packages**:
   - `pkgs/alma.nix`: Multi-platform Alma CLI (`alma`) and GUI (`alma-desktop`) packaging with `extraEnv` / `extraArgs` wrapper overrides and centralized `passthru.release` metadata.
   - `pkgs/alma-desktop.nix`: Desktop-focused wrapper exposing `alma-desktop`, desktop assets, and macOS `Applications/Alma.app`.
-  - `pkgs/alma-backup/`: Shell-based incremental backup tool built with `writeShellApplication` (which runs `shellcheck` during its build).
+  - `pkgs/alma-backup/`: Shell-based incremental backup tool built with `writeShellApplication` (which runs `shellcheck` during its build), plus `test.sh`.
 - **Home Manager module**: `modules/home-manager.nix`.
 
 ## Local Development & Git Hooks
@@ -30,17 +30,22 @@ You can also run the pre-commit hook directly at any time:
 
 ## Local Verification Commands
 
-Run these commands before opening a pull request:
+Before pushing changes, run the same checks enforced by `.github/workflows/ci.yml`:
 
 ```bash
 # Format all Nix files
 nix fmt
 
 # Run all flake checks (formatting, deadnix, alma-backup + shellcheck, home-manager-eval)
-nix flake check
+nix flake check -L
 
-# Build the Alma package and run installCheckPhase self-tests
-nix build .#alma
+# Build all packages (including Alma installCheckPhase self-tests)
+nix build .#alma -L
+nix build .#alma-desktop -L
+nix build .#alma-backup -L
+
+# Run alma-backup test suite
+bash pkgs/alma-backup/test.sh
 
 # Inspect centralized upstream release metadata
 nix eval --json .#packages.x86_64-linux.alma.passthru.release

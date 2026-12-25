@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Flake check and Linux package builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@08dcb3a5e62fa31e2da3d490afc4176ef55ecd72 # v30
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Cache Nix store
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+
+      - name: Run flake checks
+        run: |
+          set -euo pipefail
+          nix flake check -L
+
+      - name: Build Linux packages
+        run: |
+          set -euo pipefail
+          nix build .#alma -L -o result-alma
+          nix build .#alma-desktop -L -o result-alma-desktop
+          nix build .#alma-backup -L -o result-alma-backup
+
+      - name: Setup Cachix (optional, main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.CACHIX_CACHE_NAME != '' && env.CACHIX_AUTH_TOKEN != ''
+        uses: cachix/cachix-action@3ba601ff5bbb07c7220846facfa2cd81eeee15a1 # v16
+        env:
+          CACHIX_CACHE_NAME: ${{ vars.CACHIX_CACHE_NAME }}
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        with:
+          name: ${{ vars.CACHIX_CACHE_NAME }}
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          skipPush: true
+
+      - name: Push verified packages to Cachix (optional, main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.CACHIX_CACHE_NAME != '' && env.CACHIX_AUTH_TOKEN != ''
+        env:
+          CACHIX_CACHE_NAME: ${{ vars.CACHIX_CACHE_NAME }}
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          cachix push "$CACHIX_CACHE_NAME" result-alma result-alma-desktop result-alma-backup

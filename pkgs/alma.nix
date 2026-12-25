@@ -81,14 +81,14 @@ let
 in
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "alma";
-  version = "0.4.3038";
+  version = "0.4.3050";
 
   # The release archive is the only source: it carries the native shell, the
   # node server with its prebuilt native modules, and the renderer bundle, none
   # of which is built here. Pinned to the immutable GitHub Release tag URL.
   src = fetchurl {
     url = "https://github.com/yetone/alma-releases/releases/download/v${finalAttrs.version}/alma-${finalAttrs.version}-linux-x64.zip";
-    hash = "sha256-tzbcDt1YlLEYI8/m2D7KvfKIbexVL9Ry6PXfvi6Urdw=";
+    hash = "sha256-/09A8ewoeqFmS6RleaZH1491KNGz6MqemGhgVsOs7bY=";
   };
 
   # The zip holds one top-level `Alma` directory with the release's layout,

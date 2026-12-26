@@ -59,19 +59,19 @@ let
   sources = {
     x86_64-linux = {
       platform = "linux-x64";
-      hash = "sha256-/09A8ewoeqFmS6RleaZH1491KNGz6MqemGhgVsOs7bY=";
+      hash = "sha256-J8XEw6WlMUs1hIOo597n95MWLuCgX/KCeoE6ZNxuMAw=";
     };
     aarch64-linux = {
       platform = "linux-arm64";
-      hash = "sha256-bgiez379/QsnsiAKlSKk2e+5/0tfGKDXpvNW7WHqmII=";
+      hash = "sha256-oeLcfUEeOXrm6Ql45pEFPfEl6J+JESW5BVbHWk60mao=";
     };
     x86_64-darwin = {
       platform = "mac-x64";
-      hash = "sha256-eSB1XwYE36nSdXAMJAWcbayoSfbbKWipW7Os6hPwwn8=";
+      hash = "sha256-3XwB/iyrMlshXrjm1NknHehtij2air0Hz5+BH9GWkl0=";
     };
     aarch64-darwin = {
       platform = "mac-arm64";
-      hash = "sha256-Xjd2BJBlE7bIoxr8qUHputFkqNqpsHmmVXai/ThrmY0=";
+      hash = "sha256-0SEyLkd81Nkwwi08wBomGM8a8WPWACc1258vm7fxLrk=";
     };
   };
 
@@ -152,7 +152,7 @@ let
 in
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "alma";
-  version = "0.4.3050";
+  version = "0.4.3096";
 
   # The release archive is the only source: it carries the native shell, the
   # node server with its prebuilt native modules, and the renderer bundle, none

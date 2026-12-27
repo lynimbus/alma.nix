@@ -65,6 +65,15 @@ let
   // lib.optionalAttrs (cfg.backup.stateDir != null) {
     ALMA_BACKUP_STATE = cfg.backup.stateDir;
   };
+
+  systemdBackupEnv =
+    backupEnv
+    // lib.optionalAttrs (config ? xdg && config.xdg ? configHome && config.xdg.configHome != null) {
+      XDG_CONFIG_HOME = config.xdg.configHome;
+    }
+    // lib.optionalAttrs (config ? xdg && config.xdg ? stateHome && config.xdg.stateHome != null) {
+      XDG_STATE_HOME = config.xdg.stateHome;
+    };
 in
 {
   options.programs.alma = {
@@ -295,7 +304,7 @@ in
           RestartSec = "10min";
           UMask = "0077";
           NoNewPrivileges = true;
-          Environment = lib.mapAttrsToList (name: value: "${name}=${value}") backupEnv;
+          Environment = lib.mapAttrsToList (name: value: "${name}=${value}") systemdBackupEnv;
         };
       };
 

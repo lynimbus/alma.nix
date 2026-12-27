@@ -82,6 +82,8 @@ ALMA_BACKUP_REPO="git@github.com:your-user/backup.git" \
   outputs = { alma-nix, ... }: {
     imports = [ alma-nix.homeManagerModules.default ];
 
+    nixpkgs.overlays = [ alma-nix.overlays.default ];
+
     programs.alma = {
       enable = true;
       backup = {

@@ -91,6 +91,10 @@
                         type = lib.types.nullOr lib.types.str;
                         default = "/home/tester/.config";
                       };
+                      xdg.stateHome = lib.mkOption {
+                        type = lib.types.nullOr lib.types.str;
+                        default = "/home/tester/.local/state";
+                      };
                       xdg.configFile = lib.mkOption {
                         type = lib.types.attrsOf lib.types.anything;
                         default = { };
@@ -175,6 +179,31 @@
             }
           ];
 
+          hmEvalEmptyRepo = mkHmEval [
+            {
+              programs.alma.backup = {
+                enable = true;
+                repo = "";
+              };
+            }
+          ];
+
+          hmEvalUnsupportedSystem = mkHmEval [
+            {
+              _module.args.pkgs = lib.mkForce (
+                pkgs
+                // {
+                  stdenv = pkgs.stdenv // {
+                    hostPlatform = pkgs.stdenv.hostPlatform // {
+                      system = "riscv64-linux";
+                    };
+                  };
+                }
+              );
+              programs.alma.enable = true;
+            }
+          ];
+
           mcpTestModule = {
             programs.mcp = {
               enable = true;
@@ -229,6 +258,40 @@
         {
           alma-backup = almaBackup;
 
+          alma-backup-test =
+            pkgs.runCommandLocal "check-alma-backup"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.findutils
+                  pkgs.git
+                  pkgs.gnugrep
+                  pkgs.jq
+                  pkgs.rsync
+                  pkgs.sqlite
+                  pkgs.zstd
+                ]
+                ++ (
+                  if isLinux then
+                    [
+                      pkgs.procps
+                      pkgs.util-linux
+                    ]
+                  else
+                    [ pkgs.flock ]
+                );
+              }
+              ''
+                set -euo pipefail
+                export HOME="$TMPDIR/home"
+                mkdir -p "$HOME"
+                export ALMA_BACKUP_RETRY_BACKOFF=0
+                bash ${./pkgs/alma-backup}/test.sh
+                ${almaBackup}/bin/alma-backup --help >/dev/null
+                touch $out
+              '';
+
           formatting = pkgs.runCommandLocal "check-formatting" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''
             find ${self} -name '*.nix' -print0 | xargs -0 nixfmt --check
             touch $out
@@ -247,6 +310,8 @@
                 hmEval.config.systemd.user.timers.alma-backup.Timer.Persistent
                 && hmEval.config.systemd.user.services.alma-backup.Service.UMask == "0077"
                 && hmEval.config.systemd.user.services.alma-backup.Service.NoNewPrivileges
+                && lib.elem "XDG_CONFIG_HOME=/home/tester/.config" hmEval.config.systemd.user.services.alma-backup.Service.Environment
+                && lib.elem "XDG_STATE_HOME=/home/tester/.local/state" hmEval.config.systemd.user.services.alma-backup.Service.Environment
                 && !(hmEval.config.launchd.agents ? alma-backup)
               );
             assert
@@ -300,6 +365,12 @@
             assert !(hmEvalNullPkg.config.xdg.configFile ? "alma/mcp.json");
             assert !(hmEvalNullPkg.config.home.activation ? almaMcpConfig);
             assert lib.any (a: lib.hasInfix "credentials" a.message) (failedAssertions hmEvalCredLeak);
+            assert lib.any (a: lib.hasInfix "programs.alma.backup.repo must be set" a.message) (
+              failedAssertions hmEvalEmptyRepo
+            );
+            assert lib.any (
+              a: lib.hasInfix "x86_64-linux" a.message && lib.hasInfix "riscv64-linux" a.message
+            ) (failedAssertions hmEvalUnsupportedSystem);
             assert failedAssertions hmEvalMcpImmutable == [ ];
             assert hmEvalMcpImmutable.config.xdg.configFile ? "alma/mcp.json";
             assert !(hmEvalMcpImmutable.config.home.activation ? almaMcpConfig);

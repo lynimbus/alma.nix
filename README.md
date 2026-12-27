@@ -209,11 +209,11 @@ systemctl --user list-timers alma-backup.timer
 
 `pkgs/alma.nix` pins the exact desktop `version` and per-platform SRI hashes against immutable GitHub Release archive URLs. `flake.nix` depends only on `nixpkgs`.
 
-- **Automated release PRs:** `.github/workflows/update.yml` checks `yetone/alma-releases` every 2 hours (and via `workflow_dispatch`) for strictly newer desktop tags matching `^v[0-9]+\.[0-9]+\.[0-9]+$` with all 4 platform archives. An isolated read-only job updates `version` and all 4 platform SRI hashes in `pkgs/alma.nix`, verifies `.#alma`, `.#alma-desktop`, and `nix flake check -L`, and a separate publish job opens or updates a PR targeting `main`.
-- **Pull request & `main` CI:** `.github/workflows/ci.yml` runs `nix flake check -L` and builds `.#alma`, `.#alma-desktop`, and `.#alma-backup` on `ubuntu-latest` with Magic Nix Cache, with optional Cachix push on `main` when `vars.CACHIX_CACHE_NAME` and `secrets.CACHIX_AUTH_TOKEN` are configured. (Note: overriding `inputs.nixpkgs.follows = "nixpkgs"` in consumer flakes may reduce binary cache hit rates when your `nixpkgs` revision differs from this flake's `flake.lock`.)
-- **Manual local bump:** Use `nix-update` with `--version-regex` to restrict updates to desktop `v0.4.x` tags:
+- **Automated release PRs:** `.github/workflows/update.yml` checks `yetone/alma-releases` every 2 hours (and via `workflow_dispatch`) for strictly newer desktop tags matching `^v([0-9]+\.[0-9]+\.[0-9]+)$` with all 4 platform archives, retrying transient network errors with backoff. An isolated read-only job updates `version` and all 4 platform SRI hashes in `pkgs/alma.nix` and verifies `.#alma`, `.#alma-desktop`, and `nix flake check -L` (manual `workflow_dispatch` runs also execute build verification even when already up to date), and a separate publish job opens or updates a PR targeting `main`.
+- **Pull request & `main` CI:** `.github/workflows/ci.yml` runs `nix flake check -L` and builds `.#alma`, `.#alma-desktop`, and `.#alma-backup` on `ubuntu-latest` with Magic Nix Cache (also runnable on demand via `workflow_dispatch`), with optional Cachix push on `main` when `vars.CACHIX_CACHE_NAME` and `secrets.CACHIX_AUTH_TOKEN` are configured. (Note: overriding `inputs.nixpkgs.follows = "nixpkgs"` in consumer flakes may reduce binary cache hit rates when your `nixpkgs` revision differs from this flake's `flake.lock`.)
+- **Manual local bump:** Use `nix-update` with `--version-regex` to restrict updates to stable desktop `vX.Y.Z` tags (ignoring mobile `android-v*` and prerelease tags):
   ```bash
-  nix-update --flake alma --version-regex='^v(0\.4\.[0-9]+)$' --build
+  nix-update --flake alma --version-regex='^v([0-9]+\.[0-9]+\.[0-9]+)$' --build
   ```
 
 ### Local Verification

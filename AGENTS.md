@@ -12,9 +12,16 @@ Repository guide for contributors and coding agents working on `alma.nix`.
   - `pkgs/alma-backup/`: Shell-based incremental backup tool built with `writeShellApplication` (which runs `shellcheck` during its build), plus `test.sh`.
 - **Home Manager module**: `modules/home-manager.nix`.
 
+## Related Documents
+
+- [README.md](./README.md): User onboarding, package overview, Home Manager options, and `alma-backup` guide.
+- [PRODUCT.md](./PRODUCT.md): Product positioning, delivered surface, and explicit non-goals.
+- [DESIGN.md](./DESIGN.md): Packaging architecture, update/patching invariants, and non-Python tooling preference.
+- [SECURITY.md](./SECURITY.md): Hash pinning, credential boundaries, backup hardening, and update workflow isolation.
+
 ## Local Development & Git Hooks
 
-Enter the development shell to get `git`, `sqlite`, `nixfmt`, `deadnix`, `shellcheck`, and `nix-update`:
+Enter the development shell to get `git`, `sqlite`, `zstd`, `nixfmt`, `deadnix`, `shellcheck`, and `nix-update`:
 
 ```bash
 nix develop
@@ -30,13 +37,25 @@ You can also run the pre-commit hook directly at any time:
 
 ## Local Verification Commands
 
-Before pushing changes, run the same checks enforced by `.github/workflows/ci.yml`:
+Run the one-click verification entrypoint before committing or pushing:
+
+```bash
+# Formatting check, static checks (shellcheck, deadnix when installed), and nix flake check -L
+./scripts/verify.sh
+
+# Include full package builds (.#alma, .#alma-desktop, .#alma-backup)
+./scripts/verify.sh --build
+```
+
+Note: `flake.nix` sets `formatter` to `nixfmt-tree` (`treefmt`), so use `nix fmt -- --ci` (not `--check`) if invoking `nix fmt` directly in check mode.
+
+Individual commands matching `.github/workflows/ci.yml`:
 
 ```bash
 # Format all Nix files
 nix fmt
 
-# Run all flake checks (formatting, deadnix, alma-backup + shellcheck, home-manager-eval)
+# Run all flake checks (formatting, deadnix, alma-backup + shellcheck, alma-backup-test, home-manager-eval)
 nix flake check -L
 
 # Build all packages (including Alma installCheckPhase self-tests)

@@ -18,4 +18,8 @@ repo_root="$(git rev-parse --show-toplevel)"
 
 find "$repo_root" -name '*.nix' -not -path '*/.git/*' -print0 | xargs -0 nixfmt --check
 deadnix --fail "$repo_root"
-shellcheck "$repo_root/pkgs/alma-backup/alma-backup.sh" "$repo_root/.githooks/pre-commit" "$repo_root/scripts/verify.sh"
+shellcheck \
+  "$repo_root/pkgs/alma-backup/alma-backup.sh" \
+  "$repo_root/pkgs/alma-backup/test.sh" \
+  "$repo_root/.githooks/pre-commit" \
+  "$repo_root/scripts/verify.sh"

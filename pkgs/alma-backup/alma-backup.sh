@@ -99,8 +99,9 @@ run_git_remote() {
 
 is_auth_or_network_error() {
   local msg="$1"
-  printf '%s\n' "$msg" | grep -Eiq \
-    'permission denied|publickey|authentication failed|host key verification failed|could not resolve host|connection timed out|connection refused|network is unreachable|no route to host|could not read from remote repository|unable to access|repository not found|access denied|ssl certificate|connection reset by peer'
+  grep -Eiq \
+    'permission denied|publickey|authentication failed|host key verification failed|could not resolve host|connection timed out|connection refused|network is unreachable|no route to host|could not read from remote repository|unable to access|repository not found|access denied|ssl certificate|connection reset by peer' \
+    <<<"$msg"
 }
 
 rollback_restore() {
@@ -711,7 +712,7 @@ sync_sqlite_db() {
   TMP_FILES+=("$tmp_db" "$tmp_zst")
   sqlite3 "$src" ".timeout 10000" ".backup '$tmp_db'"
   sqlite3 "$tmp_db" "VACUUM;"
-  sqlite3 "$tmp_db" "PRAGMA quick_check;" | grep -qx "ok"
+  grep -qx "ok" < <(sqlite3 "$tmp_db" "PRAGMA quick_check;")
   zstd -q -f -o "$tmp_zst" -- "$tmp_db"
   rm -f -- "$tmp_db"
   chmod 600 -- "$tmp_zst"
@@ -950,7 +951,7 @@ cmd_verify() {
       printf 'alma-backup: verify failed: could not decompress chat_threads.db.zst\n' >&2
       exit 1
     fi
-    if ! sqlite3 "$tmp_db" "PRAGMA quick_check;" | grep -qx "ok"; then
+    if ! grep -qx "ok" < <(sqlite3 "$tmp_db" "PRAGMA quick_check;"); then
       printf 'alma-backup: verify failed: chat_threads.db.zst failed PRAGMA quick_check\n' >&2
       exit 1
     fi
@@ -958,7 +959,7 @@ cmd_verify() {
     count=$((count + 1))
   elif [[ -f "$DEST/chat_threads.db" ]]; then
     assert_contained "$DEST_REAL" "$DEST/chat_threads.db"
-    if ! sqlite3 "$DEST/chat_threads.db" "PRAGMA quick_check;" | grep -qx "ok"; then
+    if ! grep -qx "ok" < <(sqlite3 "$DEST/chat_threads.db" "PRAGMA quick_check;"); then
       printf 'alma-backup: verify failed: chat_threads.db failed PRAGMA quick_check\n' >&2
       exit 1
     fi
@@ -1046,13 +1047,13 @@ cmd_restore() {
       printf 'alma-backup: aborting restore: could not decompress backup chat_threads.db.zst\n' >&2
       exit 1
     fi
-    if ! sqlite3 "$verified_db" "PRAGMA quick_check;" | grep -qx "ok"; then
+    if ! grep -qx "ok" < <(sqlite3 "$verified_db" "PRAGMA quick_check;"); then
       printf 'alma-backup: aborting restore: backup chat_threads.db.zst failed PRAGMA quick_check\n' >&2
       exit 1
     fi
   elif [[ -f "$DEST/chat_threads.db" ]]; then
     assert_contained "$DEST_REAL" "$DEST/chat_threads.db"
-    if ! sqlite3 "$DEST/chat_threads.db" "PRAGMA quick_check;" | grep -qx "ok"; then
+    if ! grep -qx "ok" < <(sqlite3 "$DEST/chat_threads.db" "PRAGMA quick_check;"); then
       printf 'alma-backup: aborting restore: backup chat_threads.db failed PRAGMA quick_check\n' >&2
       exit 1
     fi
@@ -1156,7 +1157,7 @@ cmd_restore() {
     tmp_db="$(mktemp "$ALMA_DIR/chat_threads.db.restore.XXXXXX")"
     TMP_FILES+=("$tmp_db")
     cp -f -- "$verified_db" "$tmp_db"
-    sqlite3 "$tmp_db" "PRAGMA quick_check;" | grep -qx "ok"
+    grep -qx "ok" < <(sqlite3 "$tmp_db" "PRAGMA quick_check;")
     chmod 600 -- "$tmp_db"
     rm -f -- "$ALMA_DIR/chat_threads.db-wal" "$ALMA_DIR/chat_threads.db-shm"
     mv -f -- "$tmp_db" "$ALMA_DIR/chat_threads.db"

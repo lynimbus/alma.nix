@@ -12,7 +12,7 @@ Runs formatting, static checks, and `nix flake check -L`:
   1. Nix formatting (`nixfmt --check`, or `nix fmt -- --ci` fallback;
      flake formatter uses nixfmt-tree/treefmt which does not accept `--check`)
   2. Static checks (`shellcheck` on repo scripts, `deadnix --fail` when installed)
-  3. Flake checks (`nix flake check -L`: formatting, deadnix, alma-backup + shellcheck,
+  3. Flake checks (`nix flake check -L`: formatting, deadnix, shellcheck, alma-backup,
      alma-backup-test, and home-manager-eval)
 
 Options:
@@ -89,7 +89,7 @@ shell_scripts=(
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck "${shell_scripts[@]}"
 else
-  printf 'verify: shellcheck not on PATH (skipping direct lint; enter "nix develop" to lint all scripts; alma-backup.sh is still checked by nix flake check)\n' >&2
+  printf 'verify: shellcheck not on PATH (will be enforced by "nix flake check")\n'
 fi
 
 step "Checking dead Nix code with deadnix"

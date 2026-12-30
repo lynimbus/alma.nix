@@ -32,7 +32,7 @@ Security invariants and boundaries for `alma.nix`.
 
 1. **`check` (`contents: read`)**: Queries `yetone/alma-releases`, filters out drafts, prereleases, and non-desktop tags, requires all 4 platform archives, and refuses downgrades.
 2. **`verify` (`contents: read`, no write token)**: Validates `LATEST_VERSION` against strict semver, prefetches and validates `sha256-...` SRI hashes with `nix store prefetch-file`, updates `pkgs/alma.nix`, runs `nix build .#alma`, `nix build .#alma-desktop`, and `nix flake check -L`, and uploads only `pkgs/alma.nix` as a short-lived artifact (`retention-days: 1`).
-3. **`publish` (`contents: write`, `pull-requests: write`)**: Re-validates version and SRI hash formats, copies only `pkgs/alma.nix`, asserts `git status --porcelain` equals exactly `" M pkgs/alma.nix"`, and opens/updates a PR (`chore/update-alma`) targeting `main`—never pushing directly to `main`.
+3. **`publish` (`contents: write`, `pull-requests: write`)**: Re-validates version and SRI hash formats, copies only `pkgs/alma.nix`, asserts `git status --porcelain` equals exactly `" M pkgs/alma.nix"`, authenticates with a scoped GitHub App token (`vars.RELEASE_APP_ID` / `secrets.RELEASE_APP_PRIVATE_KEY`) or fine-grained PAT (`secrets.RELEASE_PR_TOKEN`, never exposed to `check` or `verify`, falling back to `secrets.GITHUB_TOKEN`), and opens/updates a PR (`chore/update-alma`) targeting `main`—never pushing directly to `main`.
 
 ## Reporting Issues
 

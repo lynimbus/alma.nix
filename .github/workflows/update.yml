@@ -369,10 +369,46 @@ jobs:
           grep -Fq "hash = \"${SRI_HASH}\";" pkgs/alma.nix
           git diff pkgs/alma.nix
 
+      - name: Mint scoped GitHub App token
+        id: app-token
+        if: env.RELEASE_APP_ID != '' && env.RELEASE_APP_PRIVATE_KEY != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        env:
+          RELEASE_APP_ID: ${{ vars.RELEASE_APP_ID }}
+          RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+        with:
+          client-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Select release PR credential source
+        id: auth
+        env:
+          HAS_APP_TOKEN: ${{ steps.app-token.outputs.token != '' }}
+          HAS_APP_ID: ${{ vars.RELEASE_APP_ID != '' }}
+          HAS_APP_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY != '' }}
+          HAS_PAT: ${{ secrets.RELEASE_PR_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$HAS_APP_TOKEN" == "true" ]]; then
+            source="github-app"
+          elif [[ "$HAS_PAT" == "true" ]]; then
+            source="release-pr-token"
+          else
+            source="github-token"
+          fi
+          if [[ "$HAS_APP_ID" != "$HAS_APP_KEY" ]]; then
+            echo "::warning::Only one of vars.RELEASE_APP_ID and secrets.RELEASE_APP_PRIVATE_KEY is set; skipping GitHub App token minting."
+          fi
+          echo "Using release PR credential source: $source"
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+
       - name: Open or update pull request
+        id: create-pr
         uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ steps.app-token.outputs.token || secrets.RELEASE_PR_TOKEN || secrets.GITHUB_TOKEN }}
           base: main
           branch: chore/update-alma
           delete-branch: true
@@ -394,3 +430,48 @@ jobs:
             - `nix build .#alma -L` (including `installCheckPhase`)
             - `nix build .#alma-desktop -L`
             - `nix flake check -L`
+
+      - name: Write authentication troubleshooting summary
+        if: failure() && (steps.app-token.outcome == 'failure' || steps.create-pr.outcome == 'failure')
+        env:
+          APP_TOKEN_OUTCOME: ${{ steps.app-token.outcome }}
+          CREATE_PR_OUTCOME: ${{ steps.create-pr.outcome }}
+          AUTH_SOURCE: ${{ steps.auth.outputs.source }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Release PR Authentication Failure"
+            echo ""
+            if [[ "$APP_TOKEN_OUTCOME" == "failure" ]]; then
+              echo "Failed to mint a GitHub App installation token using \`vars.RELEASE_APP_ID\` and \`secrets.RELEASE_APP_PRIVATE_KEY\`."
+              echo ""
+              echo "Verify that:"
+              echo "- \`vars.RELEASE_APP_ID\` is set to the GitHub App's Client ID or App ID."
+              echo "- \`secrets.RELEASE_APP_PRIVATE_KEY\` contains the valid PEM private key for the App."
+              echo "- The GitHub App is installed on \`${GITHUB_REPOSITORY}\` with repository permissions:"
+              echo "  - **Contents:** Read and write"
+              echo "  - **Pull requests:** Read and write"
+            elif [[ "$AUTH_SOURCE" == "github-token" ]]; then
+              echo "Pull request creation failed while falling back to \`secrets.GITHUB_TOKEN\` (typically HTTP 403: *GitHub Actions is not permitted to create or approve pull requests*)."
+              echo "Even if repository settings allow \`GITHUB_TOKEN\` to open pull requests, PRs opened with \`GITHUB_TOKEN\` do not trigger \`.github/workflows/ci.yml\`."
+              echo ""
+              echo "Configure one of the following scoped credentials on \`${GITHUB_REPOSITORY}\` with **Contents: Read and write** and **Pull requests: Read and write** permissions:"
+              echo ""
+              echo "1. **GitHub App (recommended):** Set repository variable \`RELEASE_APP_ID\` and repository secret \`RELEASE_APP_PRIVATE_KEY\`."
+              echo "2. **Fine-grained PAT (alternative):** Set repository secret \`RELEASE_PR_TOKEN\` scoped only to \`${GITHUB_REPOSITORY}\`."
+            elif [[ "$AUTH_SOURCE" == "release-pr-token" ]]; then
+              echo "Pull request creation failed while authenticating with \`secrets.RELEASE_PR_TOKEN\` (possible HTTP 401/403 due to an expired token or missing repository permissions)."
+              echo ""
+              echo "Verify that \`secrets.RELEASE_PR_TOKEN\` is unexpired, scoped to \`${GITHUB_REPOSITORY}\`, and granted:"
+              echo "- **Contents:** Read and write"
+              echo "- **Pull requests:** Read and write"
+            else
+              echo "Pull request creation failed while authenticating with the minted GitHub App token (possible HTTP 401/403 due to missing permissions or branch protection)."
+              echo ""
+              echo "Verify that the GitHub App installed on \`${GITHUB_REPOSITORY}\` has:"
+              echo "- **Contents:** Read and write"
+              echo "- **Pull requests:** Read and write"
+            fi
+            echo ""
+            echo "See the \`Release Pinning, CI & Auto-Update\` section in \`README.md\` for full setup instructions."
+          } >> "$GITHUB_STEP_SUMMARY"

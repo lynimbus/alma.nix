@@ -55,7 +55,7 @@ Individual commands matching `.github/workflows/ci.yml`:
 # Format all Nix files
 nix fmt
 
-# Run all flake checks (formatting, deadnix, alma-backup + shellcheck, alma-backup-test, home-manager-eval)
+# Run all flake checks (formatting, deadnix, shellcheck, alma-backup, alma-backup-test, home-manager-eval)
 nix flake check -L
 
 # Build all packages (including Alma installCheckPhase self-tests)

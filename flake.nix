@@ -302,6 +302,15 @@
             touch $out
           '';
 
+          shellcheck = pkgs.runCommandLocal "check-shellcheck" { nativeBuildInputs = [ pkgs.shellcheck ]; } ''
+            set -euo pipefail
+            {
+              find ${self} -type f -name '*.sh' -print0
+              printf '%s\0' ${self}/.githooks/pre-commit
+            } | xargs -0 shellcheck
+            touch $out
+          '';
+
           home-manager-eval =
             assert failedAssertions hmEval == [ ];
             assert

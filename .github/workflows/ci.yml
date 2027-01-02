@@ -49,7 +49,7 @@ jobs:
 
       - name: Setup Cachix (optional, main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.CACHIX_CACHE_NAME != '' && env.CACHIX_AUTH_TOKEN != ''
-        uses: cachix/cachix-action@3ba601ff5bbb07c7220846facfa2cd81eeee15a1 # v16
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
         env:
           CACHIX_CACHE_NAME: ${{ vars.CACHIX_CACHE_NAME }}
           CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
